@@ -21,6 +21,7 @@ Subcommands:
   fleet            inspect hosts, check fleet health, and forward openswarm commands over local / SSH / instabox transports
   batch            queue task cards across fleet hosts and collect their branches
   graph validate   validate a declarative task-graph file (read-only; M39, #300)
+                   execute one with `run --graph <file>` (topo dispatch via batch; #301)
   verify-remote    verify a fleet run on another host in a temporary worktree
   bus              initialize or inspect a GitHub issue bus repository
   intake           SuperAgent autonomy layer (M27): policy, ingest, replay, tickets, decisions, close
@@ -2383,7 +2384,7 @@ def compute_routing_weights(entries, min_samples=8):
     for entry in entries:
         if not isinstance(entry, dict) or not entry.get("backend"):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch"):
             # M7 slice 1 (#122) / slice 2 (#124): a batch or fleet
             # routing-decision record is not a run outcome — it must not
             # inflate run counts or pass rates. A fleet-health reap record
@@ -2553,7 +2554,7 @@ def compute_adaptive_margins(entries, policy):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -2934,7 +2935,7 @@ def compute_advice_accuracy(entries):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -3052,7 +3053,7 @@ def compute_weighted_eval(entries, margin=0.10, plan_ok=None):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -3240,7 +3241,7 @@ def compute_gate_eval(entries, margin=0.10,
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -14350,7 +14351,7 @@ def cmd_ledger_backfill_pass(args):
                 continue
             if not isinstance(entry, dict):
                 continue
-            if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery"):
+            if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch"):
                 # M7 slice 1 (#122) / slice 2 (#124): a batch or fleet
                 # routing-decision record is not a run outcome — backfill
                 # must not stamp exec_pass on it. Same for a fleet-health
@@ -16701,7 +16702,7 @@ def batch_dependency_failure(summary, row):
     return None
 
 
-def batch_stack_base(summary, row, batch_base=None):
+def batch_stack_base(summary, row, batch_base=None, repo=None):
     """(base commit, stacked_on) for dispatching a row whose deps all passed.
 
     The successor starts from the commit of its latest (highest-order)
@@ -16709,6 +16710,16 @@ def batch_stack_base(summary, row, batch_base=None):
     branch. stacked_on maps every dependency card to the commit stacked.
     A passed dependency with no commit made no changes, so it stacks as the
     batch base. With no dependencies, (None, {}) means "use the batch base".
+
+    M39 slice 2 (#301): with several dependencies whose commits are not
+    already ancestors of the latest one (a diamond: b and c both build on
+    a, d depends on both), starting from the latest alone would drop the
+    other branches' work from the successor's worktree. When `repo` is
+    given, the missing dependency commits are merged into a synthetic
+    merge commit (git merge-tree + commit-tree, no worktree touched) and
+    that becomes the base, so every stacked commit is an ancestor of the
+    successor. A merge conflict fails loudly naming the dependencies —
+    the card is not dispatched on a silently partial stack.
     """
     by_card = {other["card"]: other for other in summary["cards"]}
     stacked_on, base, latest_order = {}, None, -1
@@ -16724,6 +16735,30 @@ def batch_stack_base(summary, row, batch_base=None):
         stacked_on[dep] = commit
         if (other.get("order") or 0) >= latest_order:
             base, latest_order = commit, (other.get("order") or 0)
+    if repo and base and len(set(stacked_on.values())) > 1:
+        for dep, commit in stacked_on.items():
+            if commit == base:
+                continue
+            rc, _, _ = git(["merge-base", "--is-ancestor", commit, base], repo)
+            if not rc:
+                continue
+            rc, tree, _ = git(["merge-tree", "--write-tree", base, commit], repo)
+            tree = (tree or "").strip().splitlines()[0].strip() if tree else ""
+            if rc or not tree:
+                raise ValueError(
+                    f"cannot stack dependencies for {row['card']!r}: merging {dep!r} "
+                    f"({commit[:12]}) into the stacked base conflicts; resolve the "
+                    f"dependency branches first")
+            rc, merged, _ = git(
+                ["-c", "user.name=openswarm", "-c", "user.email=openswarm@localhost",
+                 "commit-tree", tree, "-p", base, "-p", commit,
+                 "-m", f"openswarm: stack dependencies for {row['card']}"], repo)
+            merged = (merged or "").strip()
+            if rc or not merged:
+                raise ValueError(
+                    f"cannot stack dependencies for {row['card']!r}: "
+                    f"merge commit for {dep!r} failed")
+            base = merged
     return base, stacked_on
 
 
@@ -17048,7 +17083,11 @@ def batch_launch(spec, row, base=None, backend=_UNSET, model=_UNSET):
     # without a --verify command is a loud failure before any dispatch,
     # never a silent plain-verify run. The remote run re-checks this
     # itself (M2 fail-fast), so a hand-built spec cannot slip through.
-    if batch_verify_evalid_requested(spec, row) and not spec.get("verify"):
+    # M39 slice 2 (#301): a graph card carries its own acceptance command
+    # (row["card_verify"]); it overrides the batch-level --verify for that
+    # card only. Rows without it dispatch exactly as before.
+    card_verify = row.get("card_verify") or spec.get("verify")
+    if batch_verify_evalid_requested(spec, row) and not card_verify:
         raise ValueError("--verify-evalid requires --verify: evalid can only replay "
                          f"a claimed acceptance command (card {row.get('card')!r})")
     host = spec["hosts"][row["host"]]
@@ -17072,7 +17111,7 @@ def batch_launch(spec, row, base=None, backend=_UNSET, model=_UNSET):
     try:
         args = ["run", "--detach", "--cwd", spec["repos"][row["host"]], "--task-file", path, "--base", base,
                 "--scope", spec.get("scope", "repo")]
-        routed = {"backend": backend, "model": model}
+        routed = {"backend": backend, "model": model, "verify": card_verify}
         for key in ("backend", "model", "effort", "verify", "budget_minutes", "card_type", "rework_of"):
             value = routed[key] if key in routed else spec.get(key)
             if value is not None:
@@ -17236,7 +17275,8 @@ def execute_batch(spec, summary):
                         batch_block_row(summary, row, *failure)
                         continue
                     try:
-                        base, stacked_on = batch_stack_base(summary, row, spec["base"])
+                        base, stacked_on = batch_stack_base(summary, row, spec["base"],
+                                                            repo=spec["repo_path"])
                     except ValueError as e:
                         # Stacking data is missing before any run started, so
                         # no live run can be hiding behind this card.
@@ -17248,7 +17288,15 @@ def execute_batch(spec, summary):
                     # and touches nothing, so dispatch stays byte-identical.
                     # M18 slice 1 (#173): quota-aware rerouting rides the
                     # same call, after weighted routing.
-                    eff_backend, eff_model, weighted_info, eff_decision, quota_info = batch_weighted_route(spec, policy)
+                    # M39 slice 2 (#301): a graph card that names its own
+                    # backend (row["card_backend"], defaults already
+                    # applied) is an explicit pick — weighted/quota routing
+                    # must not reroute it, same as an explicit --backend.
+                    if row.get("card_backend"):
+                        eff_backend, eff_model = row["card_backend"], spec.get("model")
+                        weighted_info = eff_decision = quota_info = None
+                    else:
+                        eff_backend, eff_model, weighted_info, eff_decision, quota_info = batch_weighted_route(spec, policy)
                     if quota_info is not None and (quota_info.get("rerouted") or quota_info.get("quota_error")):
                         print(f"quota: {quota_info['reason']}", file=sys.stderr)
                     if quota_info is not None and quota_info.get("all_exhausted"):
@@ -17319,6 +17367,13 @@ def execute_batch(spec, summary):
                                 batch_record_routing_decision(summary, row, spec.get("card_type"),
                                                             weighted_info, eff_decision, quota_info)
                             batch_change(summary, row, "started", status="running")
+                            if spec.get("graph"):
+                                # M39 slice 2 (#301): graph dispatch is
+                                # auditable from the ledger alone — order,
+                                # dependencies, and the stacked base each
+                                # card actually started from.
+                                graph_record_ledger(summary, row, "dispatched",
+                                                    backend=eff_backend, model=eff_model)
                             count += 1
                         except (OSError, ValueError, RuntimeError, KeyError) as e:
                             batch_change(summary, row, "finished", status="failed", summary=str(e))
@@ -17452,6 +17507,188 @@ def cmd_batch(args, policy):
         print(json.dumps({"id": bid, "runner_pid": proc.pid}))
         return
     raise SystemExit(execute_batch(spec, summary))
+
+
+def graph_record_ledger(summary, row, status, backend=None, model=None, extra=None):
+    """Ledger entry for one graph dispatch decision (M39 slice 2, #301).
+
+    Mirrors batch_record_blocked: the controller ledger is where dispatch
+    decisions are read, so a graph card's dispatch — order, dependencies,
+    the stacked base it started from, its run id — is recorded here under
+    the graph batch id, flagged graph_dispatch so routing-stat readers
+    skip it (it is a decision record, not a run outcome; the run itself
+    writes its own ledger entry). Blocked graph cards keep the existing
+    batch_record_blocked entry. A ledger write failure must not fail the
+    graph, so it is reported and the batch summary stays authoritative.
+    """
+    graph = summary.get("graph") or {}
+    try:
+        entry = {"id": f"graph-{summary['id']}-{row['card']}" if row else f"graph-{summary['id']}",
+                 "run_id": (row or {}).get("run_id"), "ts": NOW(),
+                 "title": (f"graph {row['card']} {status}" if row
+                           else f"graph {graph.get('file')} {status}"),
+                 "status": status, "batch_id": summary["id"],
+                 "card": (row or {}).get("card"), "order": (row or {}).get("order"),
+                 "depends_on": (row or {}).get("depends_on"),
+                 "stacked_on": (row or {}).get("stacked_on"),
+                 "base": (row or {}).get("base") or summary.get("base"),
+                 "backend": backend, "model": model,
+                 "graph": True, "graph_dispatch": True,
+                 "graph_file": graph.get("file"), "graph_order": graph.get("order"),
+                 "scope": summary.get("scope"), "seconds": None}
+        if extra:
+            entry.update(extra)
+        append_ledger(entry)
+    except OSError as error:
+        print(f"openswarm: warning: could not record graph {status} in ledger: {error}",
+              file=sys.stderr)
+
+
+def cmd_run_graph(args, policy, custom_backends=None):
+    """Execute a declarative task graph: `run --graph <file>` (M39 slice 2, #301).
+
+    The graph is validated with the slice 1 validator before anything is
+    dispatched — an illegal graph exits 2 with zero dispatch and zero
+    state written. A valid graph is materialized as batch cards and run
+    through the existing batch scheduler on the local host, so topo-order
+    dispatch, stacked bases (a successor starts from its latest passed
+    dependency's commit), failure blocking, and the blocked-card ledger
+    record are the M4 batch semantics unchanged. Per-card backend/verify
+    ride on the batch row (card_backend/card_verify); a card with no
+    backend anywhere falls back to --backend, else routes at dispatch
+    like a batch without --backend. Single-card run/batch/fleet paths
+    are untouched.
+    """
+    if getattr(args, "prompt", None) or getattr(args, "task_file", None):
+        raise ValueError("--graph cannot be combined with --prompt/--task-file: "
+                         "each graph card carries its own task")
+    if getattr(args, "verify", None):
+        raise ValueError("--graph cannot be combined with --verify: "
+                         "each graph card carries its own acceptance command")
+    if getattr(args, "verify_evalid", False):
+        raise ValueError("--graph cannot be combined with --verify-evalid yet: "
+                         "graph cards verify with their own acceptance command")
+    if getattr(args, "no_worktree", False):
+        raise ValueError("--graph always runs each card in an isolated worktree; "
+                         "drop --no-worktree")
+    validate_card_type(policy, getattr(args, "card_type", None))
+    known = list(KNOWN_BACKEND_IDS)
+    customs = custom_backends
+    if customs is None:
+        customs = load_custom_backends(policy, explicit=getattr(args, "backends_file", None))
+    known.extend(backend["id"] for backend in customs)
+    graph = validate_task_graph(load_task_graph(args.graph), known_backends=known)
+    missing_task = [card["id"] for card in graph["cards"] if not card["task"]]
+    if missing_task:
+        raise ValueError("graph card(s) without a task cannot be dispatched: "
+                         + ", ".join(missing_task)
+                         + "; set 'task' on each card in the graph file")
+    if getattr(args, "dry_run", False):
+        print(json.dumps({"ok": True, "dry_run": True, "graph": os.path.abspath(args.graph),
+                          "order": graph["order"],
+                          "cards": [{"card": card["id"], "order": card["order"],
+                                     "depends_on": card["depends_on"],
+                                     "backend": card["backend"] or getattr(args, "backend", None),
+                                     "verify": card["verify"]} for card in graph["cards"]]},
+                         indent=2, ensure_ascii=False))
+        return graph
+    hosts = fleet_config()
+    local = fleet_host("local", hosts)
+    if local["kind"] != "local":
+        raise ValueError("fleet host 'local' must have kind local")
+    repo = os.path.realpath(os.path.expanduser(getattr(args, "cwd", None) or os.getcwd()))
+    repo = host_require(local, host_git(local, repo, ["rev-parse", "--show-toplevel"]),
+                        "repository check").decode().strip()
+    base = host_require(local, host_git(local, repo, ["rev-parse", "--verify", "--end-of-options",
+                                                      (getattr(args, "base", None) or "HEAD") + "^{commit}"]),
+                        "base resolution").decode().strip()
+    minutes = args.budget_minutes if getattr(args, "budget_minutes", None) is not None \
+        else policy["run"]["timeout_seconds"] / 60
+    try:
+        check_budget(policy, [(card["backend"] or getattr(args, "backend", None), minutes)
+                              for card in graph["cards"]])
+    except BudgetExceeded as error:
+        budget_error(error)
+    bid = new_run_id()
+    directory = os.path.join(DATA, "batches", bid)
+    cards_dir = os.path.join(directory, "cards")
+    os.makedirs(cards_dir, exist_ok=True)
+    graph_info = {"file": os.path.abspath(args.graph), "order": graph["order"]}
+    spec = {"id": bid, "repo": repo, "repo_path": repo, "base": base, "local": local,
+            "hosts": {"local": local}, "repos": {"local": repo},
+            "per_host": 1, "backend": getattr(args, "backend", None),
+            "provider": execution_provider(getattr(args, "backend", None), None, policy),
+            "backend_explicit": bool(getattr(args, "backend", None)),
+            "backends_file": getattr(args, "backends_file", None),
+            "concurrency": policy.get("concurrency") if isinstance(policy.get("concurrency"), dict) else {},
+            "model": getattr(args, "model", None), "effort": getattr(args, "effort", None),
+            "card_type": getattr(args, "card_type", None),
+            "rework_of": getattr(args, "rework_of", None),
+            "paths": getattr(args, "paths", None) or [],
+            "verify": None, "verify_evalid": False, "evalid_bin": None,
+            "scope": getattr(args, "scope", "repo"),
+            "health_gate": bool(getattr(args, "health_gate", False)),
+            "no_health_gate": bool(getattr(args, "no_health_gate", False)),
+            "skip_health_gate": bool(getattr(args, "skip_health_gate", False)),
+            "budget_minutes": getattr(args, "budget_minutes", None)
+                              or round(policy["run"]["timeout_seconds"] / 60),
+            "poll_seconds": 0.5, "graph": graph_info}
+    rows = []
+    for card in graph["cards"]:
+        path = os.path.join(cards_dir, card["id"] + ".md")
+        text = card["task"].rstrip("\n") + "\n"
+        if card["depends_on"]:
+            # Planner metadata, stripped before dispatch like batch cards;
+            # the row's depends_on (card ids) drives the scheduler.
+            text += "depends_on: " + ", ".join(dep + ".md" for dep in card["depends_on"]) + "\n"
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        rows.append({"card": card["id"], "path": path, "host": "local", "state": "queued",
+                     "status": "queued", "depends_on": card["depends_on"],
+                     "order": card["order"], "card_backend": card["backend"],
+                     "card_verify": card["verify"],
+                     "verify_evalid": False, "verify_evalid_verdict": None,
+                     "verify_rc": None, "branch": None, "commit": None,
+                     "seconds": None, "summary": ""})
+    summary = {"id": bid, "repo": repo, "base": base, "scope": spec["scope"],
+               "state": "queued", "started": NOW(), "graph": graph_info,
+               "plan": [{"card": row["card"], "depends_on": row["depends_on"],
+                         "order": row["order"]} for row in rows],
+               "cards": rows}
+    jsave(os.path.join(directory, "spec.json"), spec)
+    batch_save(summary)
+    graph_record_ledger(summary, None, "dispatched")
+    if getattr(args, "detach", False):
+        with open(os.path.join(directory, "batch.out"), "w", encoding="utf-8") as log:
+            proc = subprocess.Popen([sys.executable, os.path.realpath(__file__), "batch",
+                                     "--batch-id", bid],
+                                    stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        print(json.dumps({"id": bid, "runner_pid": proc.pid, "graph": graph_info["file"],
+                          "order": graph["order"]}))
+        return summary
+    rc = execute_batch(spec, summary)
+    graph_record_ledger(summary, None, "finished", extra={
+        "graph_cards": [{"card": row["card"], "order": row["order"], "status": row["status"],
+                         "run_id": row.get("run_id"), "branch": row.get("branch"),
+                         "commit": row.get("commit"), "verify_rc": row.get("verify_rc"),
+                         "depends_on": row["depends_on"],
+                         "stacked_on": row.get("stacked_on"),
+                         "blocked_by": row.get("blocked_by")} for row in summary["cards"]]})
+    print(json.dumps({"id": bid, "ok": rc == 0, "graph": graph_info["file"],
+                      "order": graph["order"], "base": base, "ledger": LEDGER,
+                      "summary": os.path.join(directory, "summary.json"),
+                      "cards": [{"card": row["card"], "order": row["order"],
+                                 "status": row["status"], "run_id": row.get("run_id"),
+                                 "branch": row.get("branch"), "commit": row.get("commit"),
+                                 "verify_rc": row.get("verify_rc"),
+                                 "depends_on": row["depends_on"],
+                                 "stacked_on": row.get("stacked_on"),
+                                 "blocked_by": row.get("blocked_by"),
+                                 "blocked_reason": row.get("blocked_reason")}
+                                for row in summary["cards"]]},
+                     indent=2, ensure_ascii=False))
+    raise SystemExit(rc)
 
 
 def verify_in_worktree(repo, rev, command, timeout):
@@ -24369,6 +24606,11 @@ def main():
     sp.add_argument("--read-only", action="store_true",
                     help="review task: allow status=done without repo changes or commits")
     sp.add_argument("--executor", help="optional GitHub bus executor routing label")
+    sp.add_argument("--graph", metavar="FILE",
+                    help="execute a declarative task-graph file (YAML/JSON, M39 #301): validated "
+                         "before any dispatch, then cards run in topo order through the batch "
+                         "scheduler (stacked bases, failure blocks dependents); per-card "
+                         "backend/verify come from the graph, --backend fills cards without one")
 
     sp = sub.add_parser("quota", help="read-only probe: remaining quota per backend (M17, #169)")
     sp.add_argument("--backends-file", help="custom backends config (JSON); defaults to $OPENSWARM_HOME/backends.json")
@@ -24829,7 +25071,10 @@ def main():
                          indent=2, ensure_ascii=False))
     elif a.cmd == "run":
         try:
-            cmd_run(a, policy, custom_backends=custom_backends)
+            if getattr(a, "graph", None):
+                cmd_run_graph(a, policy, custom_backends=custom_backends)
+            else:
+                cmd_run(a, policy, custom_backends=custom_backends)
         except ValueError as error:
             print(f"openswarm: {error}", file=sys.stderr)
             sys.exit(2)
