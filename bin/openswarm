@@ -457,14 +457,53 @@ def load_lesson_records(directory):
     return records
 
 
-def select_lessons(policy, card_type=None, backend=None, card_text="", paths=None):
+# Deterministic keyword relevance (M40 slice 1, #307). Tokenization is
+# deliberately simple and fully reproducible: lowercase, split on any run of
+# non-alphanumeric characters (so case, punctuation, hyphens, underscores and
+# dots all normalize away), drop one-character tokens and the stopwords
+# below. A lesson's score is the number of *distinct* tokens shared between
+# its id+rule text and the card text; repetition never inflates the score.
+# There is no stemming, synonym handling, or embedding: "validate" and
+# "validation" are different tokens. The score only reorders lessons that
+# already passed the hard filters (guard_level, applies_to); it can never
+# admit a lesson those filters excluded. When every score is 0 (empty card
+# text or zero overlap) the sort key degenerates to the pre-M40 specificity
+# tuple, so the legacy order is preserved exactly.
+LESSON_KEYWORD_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "before", "by", "do", "does",
+    "for", "from", "if", "in", "into", "is", "it", "its", "must", "never",
+    "no", "not", "of", "on", "only", "or", "so", "than", "that", "the",
+    "then", "this", "to", "use", "using", "when", "with", "without",
+})
+
+
+def lesson_keyword_tokens(text):
+    return {token for token in re.findall(r"[a-z0-9]+", str(text or "").lower())
+            if len(token) >= 2 and token not in LESSON_KEYWORD_STOPWORDS}
+
+
+def lesson_keyword_score(lesson, card_tokens):
+    if not card_tokens:
+        return 0, []
+    overlap = sorted(lesson_keyword_tokens(f"{lesson['id']} {lesson['rule']}") & card_tokens)
+    return len(overlap), overlap
+
+
+def select_lessons_detailed(policy, card_type=None, backend=None, card_text="", paths=None):
+    """select_lessons plus per-lesson ranking details for `lessons preview`.
+
+    Returns (block, ids, details) where details covers every lesson that
+    passed the hard filters, in final rank order, including entries cut by
+    the count/character budget (included=False with the truncation reason).
+    """
     repo = os.path.expanduser(str((policy.get("knowledge") or {}).get("repo") or DEFAULT_KNOWLEDGE_REPO))
     directory = os.path.join(repo, "lessons")
     try:
         records = load_lesson_records(directory)
     except ValueError as error:
         print(f"openswarm: warning: {error}", file=sys.stderr)
-        return "", []
+        return "", [], []
+    card_tokens = lesson_keyword_tokens(card_text)
     matched = []
     for lesson, _path in records:
         if lesson["guard_level"] not in ("L2", "L3"):
@@ -480,19 +519,49 @@ def select_lessons(policy, card_type=None, backend=None, card_text="", paths=Non
         dimensions = sum(bool(applies[key]) for key in ("card_types", "paths", "backends"))
         selector_size = sum(len(applies[key]) for key in ("card_types", "paths", "backends"))
         specificity = (-dimensions, -max(path_literals, default=0), selector_size, lesson["id"])
-        matched.append((specificity, lesson))
+        score, keywords = lesson_keyword_score(lesson, card_tokens)
+        hit_dimensions = [f"{key}={card_type if key == 'card_types' else backend if key == 'backends' else ','.join(applies[key])}"
+                          for key in ("card_types", "paths", "backends") if applies[key]]
+        matched.append(((-score,) + specificity, lesson, {
+            "id": lesson["id"], "keyword_score": score, "keywords": keywords,
+            "hit_dimensions": hit_dimensions, "included": False, "truncated": None,
+        }))
     matched.sort(key=lambda item: item[0])
-    lines, ids, length = [], [], len(LESSONS_HEADER)
-    for _, lesson in matched:
+    lines, ids, details, length = [], [], [], len(LESSONS_HEADER)
+    for rank, (_, lesson, detail) in enumerate(matched, 1):
+        detail["rank"] = rank
         rule = " ".join(lesson["rule"].split())
         line = f"[{lesson['id']}] {rule}"
         added = len(line) + (1 if lines else 0)
-        if len(lines) >= LESSONS_MAX_COUNT or length + added > LESSONS_MAX_CHARS:
-            continue
-        lines.append(line)
-        ids.append(lesson["id"])
-        length += added
-    return (LESSONS_HEADER + "\n".join(lines), ids) if lines else ("", [])
+        if len(lines) >= LESSONS_MAX_COUNT:
+            detail["truncated"] = f"budget: max {LESSONS_MAX_COUNT} lessons"
+        elif length + added > LESSONS_MAX_CHARS:
+            detail["truncated"] = f"budget: max {LESSONS_MAX_CHARS} chars"
+        else:
+            detail["included"] = True
+            lines.append(line)
+            ids.append(lesson["id"])
+            length += added
+        details.append(detail)
+    block = (LESSONS_HEADER + "\n".join(lines)) if lines else ""
+    return block, ids, details
+
+
+def select_lessons(policy, card_type=None, backend=None, card_text="", paths=None):
+    block, ids, _details = select_lessons_detailed(policy, card_type, backend, card_text, paths)
+    return block, ids
+
+
+def format_lesson_ranking(details):
+    """Human-readable ranking reasons for `lessons preview` (M40 slice 1)."""
+    lines = ["Lesson ranking (keyword score desc, then specificity; budget-truncated entries shown):"]
+    for detail in details:
+        status = "included" if detail["included"] else f"truncated ({detail['truncated']})"
+        keywords = ",".join(detail["keywords"]) or "-"
+        dims = ",".join(detail["hit_dimensions"]) or "global"
+        lines.append(f"- [{detail['id']}] {status} rank={detail['rank']} "
+                     f"keyword_score={detail['keyword_score']} keywords={keywords} dims={dims}")
+    return "\n".join(lines)
 
 
 def add_lessons_to_prompt(prompt, policy, card_type=None, backend=None, card_text="", paths=None):
@@ -24472,6 +24541,7 @@ def main():
     lp.add_argument("--card-type")
     lp.add_argument("--backend")
     lp.add_argument("--paths", nargs="+", default=[])
+    lp.add_argument("--card-text", default="", help="card text used for keyword relevance ranking")
     lp = lessons_sub.add_parser("propose", help="propose lessons from linked P0/P1 Codex PR findings")
     lp.add_argument("--fleet", action="store_true", help="read the merged fleet ledger")
     lp.add_argument("--since", type=float, default=30, help="only inspect runs from the last DAYS (default: 30)")
@@ -25031,9 +25101,12 @@ def main():
             sys.exit(result)
     elif a.cmd == "lessons":
         if a.lessons_cmd == "preview":
-            lesson_block, _ = select_lessons(policy, a.card_type, a.backend, paths=a.paths)
-            pattern_block, _ = select_patterns(policy, a.card_type, a.backend, paths=a.paths)
+            lesson_block, _, lesson_details = select_lessons_detailed(
+                policy, a.card_type, a.backend, card_text=a.card_text, paths=a.paths)
+            pattern_block, _ = select_patterns(policy, a.card_type, a.backend, card_text=a.card_text, paths=a.paths)
             blocks = [block for block in (lesson_block, pattern_block) if block]
+            if lesson_details:
+                blocks.append(format_lesson_ranking(lesson_details))
             if blocks:
                 print("\n\n".join(blocks))
         elif a.lessons_cmd == "escalate":
