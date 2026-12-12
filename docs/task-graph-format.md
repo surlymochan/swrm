@@ -3,10 +3,10 @@
 A declarative task graph is one YAML (`.yaml`/`.yml`) or JSON (`.json`)
 file describing a whole batch: cards, dependency edges, backends, and
 acceptance commands. `openswarm graph validate <file>` checks the file
-before anything is dispatched; slice 2 wires it into dispatch
-(`run --graph`), where the semantics below match the existing M4 batch
-cards: `depends_on` lists, topo-order dispatch, a failed card blocks its
-dependents.
+before anything is dispatched; `openswarm run --graph <file>` executes
+it (M39 slice 2, #301), where the semantics below match the existing M4
+batch cards: `depends_on` lists, topo-order dispatch, a failed card
+blocks its dependents.
 
 ## Example
 
@@ -102,3 +102,43 @@ Unsupported: tabs, flow mappings, anchors/aliases, multi-document files,
 `|+` (treated like `|` — one trailing newline). Blank lines inside a
 `|...` block are preserved; a `|` block with no indented lines is empty.
 JSON files accept the full JSON syntax for the same structure.
+
+## Execution (`run --graph`, M39 slice 2, #301)
+
+`openswarm run --graph <file> --cwd <repo>` validates the graph first —
+an illegal graph exits 2 with zero dispatch and zero state written —
+then materializes the cards and runs them through the existing batch
+scheduler on the local host, one card at a time:
+
+- **Topo-order dispatch**: a card is dispatched only after every
+  dependency finished `done`; declaration order breaks ties.
+- **Stacked bases**: a successor's worktree starts from its latest
+  passed dependency's commit. With several dependencies whose commits
+  are not already ancestors of the latest (a diamond), the missing
+  dependency commits are merged into a synthetic merge commit that
+  becomes the base, so no predecessor's work is dropped; a merge
+  conflict fails the card loudly instead of dispatching on a partial
+  stack. `stacked_on` in the summary/ledger maps each dependency to
+  the commit stacked.
+- **Failure blocking**: a card whose dependency finished without
+  passing (failed, partial, or itself blocked) is never dispatched;
+  it is recorded `blocked` with `blocked_by`/`blocked_reason` in the
+  batch summary and the ledger, and blocks its own dependents
+  transitively. Independent cards still run.
+- **Per-card backend/verify**: the card's effective `backend` is an
+  explicit pick (weighted/quota routing does not reroute it);
+  `--backend` fills cards with no backend anywhere, otherwise the
+  backend routes at dispatch like a batch without `--backend`. The
+  card's effective `verify` is its acceptance command. Every card
+  needs a `task` to dispatch. `--graph` cannot be combined with
+  `--prompt`/`--task-file`/`--verify`/`--verify-evalid`/`--no-worktree`.
+- **Ledger**: a graph-start entry, one `graph_dispatch` entry per
+  dispatched card (order, dependencies, `stacked_on`, base, run id),
+  the existing blocked-card entries, and a graph-finished entry with
+  per-card status/commit — dispatch order, stacking, and blocking are
+  all auditable from the ledger alone. The batch summary lives at
+  `$OPENSWARM_HOME/batches/<id>/summary.json` (`batch status <id>`
+  reads it); `--detach` runs the graph in the background, `--dry-run`
+  prints the plan and writes nothing.
+
+Single-card `run`, `batch`, and `fleet` behavior is unchanged.
