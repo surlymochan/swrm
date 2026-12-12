@@ -11,7 +11,7 @@ usage: openswarm run [-h] [--type TYPE] [--difficulty DIFFICULTY]
                      [--keep-worktree] [--no-fallback]
                      [--budget-minutes BUDGET_MINUTES] [--detach] [--dry-run]
                      [--health-gate] [--no-health-gate] [--skip-health-gate]
-                     [--read-only] [--executor EXECUTOR]
+                     [--read-only] [--executor EXECUTOR] [--graph FILE]
 
 options:
   -h, --help            show this help message and exit
@@ -80,3 +80,9 @@ options:
   --read-only           review task: allow status=done without repo changes or
                         commits
   --executor EXECUTOR   optional GitHub bus executor routing label
+  --graph FILE          execute a declarative task-graph file (YAML/JSON, M39
+                        #301): validated before any dispatch, then cards run
+                        in topo order through the batch scheduler (stacked
+                        bases, failure blocks dependents); per-card
+                        backend/verify come from the graph, --backend fills
+                        cards without one
