@@ -374,7 +374,10 @@ path hints alongside paths named in the task card. Preview a selection with:
 openswarm lessons preview --card-type fix --backend codex --paths src/file.py
 ```
 
-Injected lesson ids are recorded in the run ledger's `lessons_injected` field.
+Injected lesson ids are recorded in the run ledger's `lessons_injected` field. When a preview would inject
+nothing, it says why instead of printing an empty block: lessons directory missing, no valid lesson files,
+every lesson excluded by the hard filters, or every matched lesson cut by the budget, with the knowledge
+repo path and counts.
 
 Propose review-derived lessons from recent ledger runs linked to P0/P1 Codex inline findings with:
 
