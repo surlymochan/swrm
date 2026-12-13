@@ -489,20 +489,35 @@ def lesson_keyword_score(lesson, card_tokens):
     return len(overlap), overlap
 
 
-def select_lessons_detailed(policy, card_type=None, backend=None, card_text="", paths=None):
-    """select_lessons plus per-lesson ranking details for `lessons preview`.
+def _select_lessons_detailed_full(policy, card_type=None, backend=None, card_text="", paths=None):
+    """select_lessons_detailed plus an empty-injection diagnostic (M41 #311).
 
-    Returns (block, ids, details) where details covers every lesson that
-    passed the hard filters, in final rank order, including entries cut by
-    the count/character budget (included=False with the truncation reason).
+    Returns (block, ids, details, diagnostic). The diagnostic distinguishes
+    why an injection is empty -- lessons directory missing, directory present
+    but no valid lesson files, every lesson excluded by the hard filters, or
+    every matched lesson cut by the budget -- so `lessons preview` never
+    reports a silent empty block. Dispatch paths ignore the diagnostic and
+    inject exactly what they injected before.
     """
     repo = os.path.expanduser(str((policy.get("knowledge") or {}).get("repo") or DEFAULT_KNOWLEDGE_REPO))
     directory = os.path.join(repo, "lessons")
+    diagnostic = {"repo": repo, "directory": directory,
+                  "directory_exists": os.path.isdir(directory),
+                  "yaml_files": 0, "valid_lessons": 0, "matched_lessons": 0,
+                  "included_lessons": 0, "reason": "ok"}
+    if diagnostic["directory_exists"]:
+        try:
+            diagnostic["yaml_files"] = sum(
+                1 for name in os.listdir(directory) if name.endswith(".yaml"))
+        except OSError:
+            diagnostic["yaml_files"] = 0
     try:
         records = load_lesson_records(directory)
     except ValueError as error:
         print(f"openswarm: warning: {error}", file=sys.stderr)
-        return "", [], []
+        diagnostic["reason"] = "unreadable"
+        return "", [], [], diagnostic
+    diagnostic["valid_lessons"] = len(records)
     card_tokens = lesson_keyword_tokens(card_text)
     matched = []
     for lesson, _path in records:
@@ -544,7 +559,54 @@ def select_lessons_detailed(policy, card_type=None, backend=None, card_text="", 
             length += added
         details.append(detail)
     block = (LESSONS_HEADER + "\n".join(lines)) if lines else ""
+    diagnostic["matched_lessons"] = len(matched)
+    diagnostic["included_lessons"] = len(ids)
+    if not ids:
+        if not diagnostic["directory_exists"]:
+            diagnostic["reason"] = "directory_missing"
+        elif not records:
+            diagnostic["reason"] = "no_valid_lessons"
+        elif not matched:
+            diagnostic["reason"] = "all_filtered"
+        else:
+            diagnostic["reason"] = "budget_excluded_all"
+    return block, ids, details, diagnostic
+
+
+def select_lessons_detailed(policy, card_type=None, backend=None, card_text="", paths=None):
+    """select_lessons plus per-lesson ranking details for `lessons preview`.
+
+    Returns (block, ids, details) where details covers every lesson that
+    passed the hard filters, in final rank order, including entries cut by
+    the count/character budget (included=False with the truncation reason).
+    """
+    block, ids, details, _diagnostic = _select_lessons_detailed_full(
+        policy, card_type, backend, card_text, paths)
     return block, ids, details
+
+
+def format_lesson_empty_diagnostic(diagnostic):
+    """Human-readable empty-injection diagnosis for `lessons preview` (M41)."""
+    reasons = {
+        "directory_missing": "lessons directory does not exist; no lesson can be injected",
+        "no_valid_lessons": "lessons directory exists but holds no valid lesson files",
+        "all_filtered": "every valid lesson was excluded by the hard filters "
+                        "(guard_level/card_types/backends/paths)",
+        "budget_excluded_all": "every matched lesson was cut by the injection budget",
+        "unreadable": "lessons directory could not be read (see warning above)",
+    }
+    reason = reasons.get(diagnostic["reason"], diagnostic["reason"])
+    return "\n".join([
+        "No lessons would be injected.",
+        f"Reason: {reason}.",
+        f"Knowledge repo: {diagnostic['repo']}",
+        f"Lessons directory: {diagnostic['directory']} "
+        f"(exists={str(diagnostic['directory_exists']).lower()}, "
+        f"yaml_files={diagnostic['yaml_files']}, "
+        f"valid_lessons={diagnostic['valid_lessons']}, "
+        f"matched_lessons={diagnostic['matched_lessons']}, "
+        f"included_lessons={diagnostic['included_lessons']})",
+    ])
 
 
 def select_lessons(policy, card_type=None, backend=None, card_text="", paths=None):
@@ -25238,10 +25300,12 @@ def main():
             sys.exit(result)
     elif a.cmd == "lessons":
         if a.lessons_cmd == "preview":
-            lesson_block, _, lesson_details = select_lessons_detailed(
+            lesson_block, _, lesson_details, lesson_diagnostic = _select_lessons_detailed_full(
                 policy, a.card_type, a.backend, card_text=a.card_text, paths=a.paths)
             pattern_block, _ = select_patterns(policy, a.card_type, a.backend, card_text=a.card_text, paths=a.paths)
             blocks = [block for block in (lesson_block, pattern_block) if block]
+            if not lesson_block:
+                blocks.append(format_lesson_empty_diagnostic(lesson_diagnostic))
             if lesson_details:
                 blocks.append(format_lesson_ranking(lesson_details))
             if blocks:

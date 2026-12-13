@@ -215,6 +215,53 @@ class LessonsTests(unittest.TestCase):
         finally:
             sys.argv = old_argv
         self.assertIn("[L-0013] protect src path", output.getvalue())
+        self.assertNotIn("No lessons would be injected", output.getvalue())
+
+    def run_preview(self, policy=None):
+        old_argv = sys.argv
+        try:
+            sys.argv = ["openswarm", "lessons", "preview", "--card-type", "fix", "--backend", "codex"]
+            output = io.StringIO()
+            with mock.patch.object(xs, "load_policy", return_value=policy or self.policy), \
+                    contextlib.redirect_stdout(output):
+                xs.main()
+        finally:
+            sys.argv = old_argv
+        return output.getvalue()
+
+    def test_preview_diagnoses_missing_lessons_directory(self):
+        policy = {"knowledge": {"repo": str(self.root / "absent")}}
+        output = self.run_preview(policy)
+        self.assertIn("No lessons would be injected", output)
+        self.assertIn("lessons directory does not exist", output)
+        self.assertIn("exists=false", output)
+        self.assertIn("valid_lessons=0", output)
+
+    def test_preview_diagnoses_empty_lessons_directory(self):
+        output = self.run_preview()
+        self.assertIn("No lessons would be injected", output)
+        self.assertIn("no valid lesson files", output)
+        self.assertIn("exists=true", output)
+        self.assertIn("yaml_files=0", output)
+
+    def test_preview_diagnoses_all_lessons_filtered(self):
+        self.write_lesson("other.yaml", "L-0014", "docs only", card_types="[docs]")
+        output = self.run_preview()
+        self.assertIn("No lessons would be injected", output)
+        self.assertIn("excluded by the hard filters", output)
+        self.assertIn("valid_lessons=1", output)
+        self.assertIn("matched_lessons=0", output)
+
+    def test_empty_diagnostic_reasons_are_distinct(self):
+        _block, _ids, _details, diag = xs._select_lessons_detailed_full(
+            {"knowledge": {"repo": str(self.root / "absent")}}, "fix", "codex")
+        self.assertEqual(diag["reason"], "directory_missing")
+        self.write_lesson("huge.yaml", "L-0015", "x" * (xs.LESSONS_MAX_CHARS + 100))
+        _block, ids, _details, diag = xs._select_lessons_detailed_full(
+            self.policy, "fix", "codex")
+        self.assertEqual(ids, [])
+        self.assertEqual(diag["reason"], "budget_excluded_all")
+        self.assertEqual(diag["matched_lessons"], 1)
 
     def test_propose_writes_new_lesson_with_class_paths_profile_and_source(self):
         self.set_ledger_finding(extra_comments=[
