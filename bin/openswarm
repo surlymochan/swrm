@@ -15,7 +15,7 @@ Subcommands:
   regress          run or compare a regression-card suite
   review           cross-family read-only review of a finished run
   consult          ask multiple executors the same question in read-only mode
-  lessons          preview, propose, and escalate executor lessons
+  lessons          preview, stats, propose, and escalate executor lessons
   patterns         propose reusable patterns and check active patterns for retirement
   lane             manage long-lived Codex app-server / Cursor ACP / Pi RPC executor lanes
   fleet            inspect hosts, check fleet health, and forward openswarm commands over local / SSH / instabox transports
@@ -574,6 +574,139 @@ def add_lessons_to_prompt(prompt, policy, card_type=None, backend=None, card_tex
         else:
             prompt += separator
     return prompt, ids
+
+
+# Injection-effectiveness accounting (M40 slice 2, #306). `lessons_injected`
+# has been recorded on every run's ledger entry since the learning loop
+# landed, but nothing ever read it back: there was no way to see which
+# lessons actually get injected, or how the runs that received them turned
+# out. `lessons stats` is that read-back. It is strictly read-only — it
+# never writes the ledger, never changes dispatch, and reports exactly what
+# the ledger holds: entries written before the field existed (or by a host
+# that does not record it) are counted as missing-field, never guessed at,
+# and an empty ledger reports empty instead of inventing rows.
+#
+# Counting rules (deterministic, reproducible from the ledger alone):
+# - one injection = one ledger entry whose `lessons_injected` list contains
+#   the lesson id (duplicates inside a single entry count once);
+# - the outcome distribution is the entry's recorded `status` verbatim
+#   (done/partial/failed/...; a missing or non-string status is "unknown"),
+#   plus the `exec_pass` true/false/unknown split when recorded;
+# - non-string or empty ids inside the list are tallied as malformed and
+#   skipped, never silently dropped;
+# - the with/without baseline compares entries that injected at least one
+#   lesson against entries that injected none. It is correlation only:
+#   lessons are selected by card type/backend/paths, so the two groups are
+#   not comparable cohorts and no causal claim is made.
+
+
+def _lesson_stats_status(entry):
+    status = entry.get("status")
+    return status if isinstance(status, str) and status.strip() else "unknown"
+
+
+def _lesson_stats_exec_pass(entry):
+    value = entry.get("exec_pass")
+    return "true" if value is True else "false" if value is False else "unknown"
+
+
+def compute_lesson_stats(entries):
+    """Aggregate per-lesson injection counts + outcome distribution.
+
+    Pure function over ledger entries (dicts); see the counting rules above.
+    """
+    lessons = {}
+    totals = {"entries": 0, "entries_with_field": 0, "entries_missing_field": 0,
+              "runs_with_lessons": 0, "runs_without_lessons": 0,
+              "injections": 0, "malformed_lesson_ids": 0}
+    baseline = {"with_lessons": {"runs": 0, "statuses": {}},
+                "without_lessons": {"runs": 0, "statuses": {}}}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        totals["entries"] += 1
+        injected = entry.get("lessons_injected")
+        if not isinstance(injected, list):
+            totals["entries_missing_field"] += 1
+            continue
+        totals["entries_with_field"] += 1
+        ids = []
+        for value in injected:
+            if isinstance(value, str) and value.strip():
+                if value not in ids:
+                    ids.append(value)
+            else:
+                totals["malformed_lesson_ids"] += 1
+        group = baseline["with_lessons" if ids else "without_lessons"]
+        group["runs"] += 1
+        status = _lesson_stats_status(entry)
+        group["statuses"][status] = group["statuses"].get(status, 0) + 1
+        if ids:
+            totals["runs_with_lessons"] += 1
+        else:
+            totals["runs_without_lessons"] += 1
+        ts = entry.get("ts")
+        ts = ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None
+        for lesson_id in ids:
+            totals["injections"] += 1
+            row = lessons.setdefault(lesson_id, {
+                "id": lesson_id, "injections": 0, "statuses": {},
+                "exec_pass": {"true": 0, "false": 0, "unknown": 0},
+                "first_ts": None, "last_ts": None})
+            row["injections"] += 1
+            row["statuses"][status] = row["statuses"].get(status, 0) + 1
+            row["exec_pass"][_lesson_stats_exec_pass(entry)] += 1
+            if ts is not None:
+                row["first_ts"] = ts if row["first_ts"] is None else min(row["first_ts"], ts)
+                row["last_ts"] = ts if row["last_ts"] is None else max(row["last_ts"], ts)
+    rows = sorted(lessons.values(), key=lambda row: (-row["injections"], row["id"]))
+    for row in rows:
+        row["statuses"] = dict(sorted(row["statuses"].items()))
+    for group in baseline.values():
+        group["statuses"] = dict(sorted(group["statuses"].items()))
+    return {"totals": totals, "lessons": rows, "baseline": baseline}
+
+
+def _lesson_stats_status_text(statuses):
+    return " ".join(f"{name}={count}" for name, count in statuses.items()) or "-"
+
+
+def lesson_stats_text(result, source):
+    """Text rendering of a `compute_lesson_stats` result."""
+    totals = result["totals"]
+    lines = [f"lesson injection stats (ledger: {source})",
+             "injections = ledger entries whose lessons_injected contains the id; "
+             "status/exec_pass are the recorded run outcomes; correlation only, "
+             "not a causal effect"]
+    if not result["lessons"]:
+        lines.append("no lesson injections recorded in ledger")
+    else:
+        lines.append(f"{'lesson':<16} {'injected':>8}  statuses (exec_pass true/false/unknown)")
+        lines.append("-" * 72)
+        for row in result["lessons"]:
+            exec_pass = row["exec_pass"]
+            lines.append(f"{row['id']:<16} {row['injections']:>8}  "
+                         f"{_lesson_stats_status_text(row['statuses'])} "
+                         f"(exec_pass {exec_pass['true']}/{exec_pass['false']}/{exec_pass['unknown']})")
+    baseline = result["baseline"]
+    lines.append(f"runs with lessons: {baseline['with_lessons']['runs']} "
+                 f"({_lesson_stats_status_text(baseline['with_lessons']['statuses'])}); "
+                 f"runs without: {baseline['without_lessons']['runs']} "
+                 f"({_lesson_stats_status_text(baseline['without_lessons']['statuses'])})")
+    lines.append(f"ledger entries: {totals['entries']} "
+                 f"(with lessons_injected field: {totals['entries_with_field']}, "
+                 f"missing/non-list field: {totals['entries_missing_field']}, "
+                 f"malformed lesson ids skipped: {totals['malformed_lesson_ids']})")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_lessons_stats(args, policy):
+    path = getattr(args, "ledger", None) or (fleet_ledger_path() if getattr(args, "fleet", False) else LEDGER)
+    result = compute_lesson_stats(ledger_entries_from(path))
+    if getattr(args, "json", False):
+        print(json.dumps({"ledger": path, **result}, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+    print(lesson_stats_text(result, path), end="")
 
 
 def parse_pattern_markdown(text):
@@ -24547,6 +24680,10 @@ def main():
     lp.add_argument("--since", type=float, default=30, help="only inspect runs from the last DAYS (default: 30)")
     lp.add_argument("--out", help="proposal output directory (default: knowledge.repo/proposals/<date>)")
     lp.add_argument("--dry-run", action="store_true", help="print proposals without writing proposal files")
+    lp = lessons_sub.add_parser("stats", help="report per-lesson injection counts and run outcomes from the ledger (read-only)")
+    lp.add_argument("--fleet", action="store_true", help="read the merged fleet ledger")
+    lp.add_argument("--ledger", help="read this ledger file instead of the default (overrides --fleet)")
+    lp.add_argument("--json", action="store_true", help="emit JSON instead of text")
     lp = lessons_sub.add_parser("escalate", help="propose L3 guards for recurring lessons")
     lp.add_argument("--out", help="proposal output directory (default: knowledge.repo/proposals/<date>)")
     lp.add_argument("--dry-run", action="store_true", help="print proposals without writing proposal or seen files")
@@ -25109,6 +25246,8 @@ def main():
                 blocks.append(format_lesson_ranking(lesson_details))
             if blocks:
                 print("\n\n".join(blocks))
+        elif a.lessons_cmd == "stats":
+            cmd_lessons_stats(a, policy)
         elif a.lessons_cmd == "escalate":
             try:
                 cmd_lessons_escalate(a, policy)

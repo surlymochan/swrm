@@ -342,6 +342,7 @@ Grouped by what the command does. `openswarm <command> --help` lists every flag.
 | `ledger accept` | Record a manual accept or reject decision for a finished run. | `$XS ledger accept <run-id> --reason "Verified on host"` |
 | `ledger backfill-pass` | Compute `exec_pass` for older ledger records. | `$XS ledger backfill-pass --fleet --recompute` |
 | `lessons preview` | Print the lesson and pattern block a dispatch would inject. | `$XS lessons preview --card-type fix --backend codex --paths src/file.py` |
+| `lessons stats` | Report per-lesson injection counts and run outcomes from the ledger (read-only). | `$XS lessons stats --fleet` |
 | `lessons propose` | Draft lessons from linked P0/P1 findings of recent runs. | `$XS lessons propose --fleet --since 30 --dry-run` |
 | `lessons escalate` | Draft L3 guard proposals for recurring lessons. | `$XS lessons escalate --dry-run` |
 | `patterns propose` | Draft patterns from compare winners and repeated peer-review findings. | `$XS patterns propose --since 30` |
