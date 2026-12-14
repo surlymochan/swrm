@@ -1,0 +1,68 @@
+{
+  "counts": {
+    "degraded": 1,
+    "ok": 1,
+    "stale": 1,
+    "unknown": 1
+  },
+  "drains": [],
+  "generated_at": 1797210706.006304,
+  "input_count": 4,
+  "overall": "degraded",
+  "schema": "guardian-observe/1",
+  "skipped_count": 0,
+  "subjects": [
+    {
+      "age_seconds": 43215.419,
+      "confidence": "low",
+      "id": "ledger-lane",
+      "kind": "lane",
+      "observed_at": 1797167490.587,
+      "reasons": [
+        "observation 43215s old (freshness window 300s)"
+      ],
+      "state": "stale",
+      "underlying_state": "ok"
+    },
+    {
+      "age_seconds": 5.12,
+      "confidence": "medium",
+      "id": "provider-a",
+      "kind": "provider",
+      "observed_at": 1797210700.8859708,
+      "reasons": [
+        "quota unsupported by provider; availability unknown"
+      ],
+      "state": "unknown",
+      "underlying_state": "unknown"
+    },
+    {
+      "age_seconds": 5.12,
+      "confidence": "high",
+      "id": "host-a",
+      "kind": "reachability",
+      "observed_at": 1797210700.8859708,
+      "reasons": [],
+      "state": "ok",
+      "underlying_state": "ok"
+    },
+    {
+      "age_seconds": 5.12,
+      "confidence": "high",
+      "id": "host-a",
+      "kind": "resource",
+      "observed_at": 1797210700.8859708,
+      "reasons": [
+        "mem_pct at 92% (warning)"
+      ],
+      "state": "degraded",
+      "underlying_state": "degraded"
+    }
+  ],
+  "thresholds": {
+    "resource_crit_pct": 95,
+    "resource_warn_pct": 85,
+    "stale_after_seconds": 300
+  },
+  "truncated": false
+}
