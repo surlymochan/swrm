@@ -11,7 +11,10 @@ usage: openswarm run [-h] [--type TYPE] [--difficulty DIFFICULTY]
                      [--keep-worktree] [--no-fallback]
                      [--budget-minutes BUDGET_MINUTES] [--detach] [--dry-run]
                      [--health-gate] [--no-health-gate] [--skip-health-gate]
-                     [--read-only] [--executor EXECUTOR] [--graph FILE]
+                     [--guardian-snapshot FILE] [--guardian-subject KIND:ID]
+                     [--guardian-state FILE] [--guardian-policy FILE]
+                     [--skip-guardian] [--read-only] [--executor EXECUTOR]
+                     [--graph FILE]
 
 options:
   -h, --help            show this help message and exit
@@ -77,6 +80,22 @@ options:
                         run even when routing.health_gate.enabled is true
   --skip-health-gate    bypass the health gate for this run; the bypass is
                         recorded in the ledger and result.json (M24, #198)
+  --guardian-snapshot FILE
+                        opt-in guardian admission gate (M44, #327): guardian-
+                        observe snapshot JSON; with --guardian-subject, refuse
+                        dispatch when admission for that subject is pause_new
+                        (down/drained/degraded/unknown/stale)
+  --guardian-subject KIND:ID
+                        guardian subject key from the snapshot, e.g.
+                        lane:lane-1 (required with --guardian-snapshot)
+  --guardian-state FILE
+                        persisted guardian admission state JSON (default
+                        $OPENSWARM_HOME/guardian-admission-state.json)
+  --guardian-policy FILE
+                        optional guardian admission policy JSON (M43 policy
+                        shape)
+  --skip-guardian       bypass the guardian gate for this run; the bypass is
+                        recorded in the ledger and result.json (M44, #327)
   --read-only           review task: allow status=done without repo changes or
                         commits
   --executor EXECUTOR   optional GitHub bus executor routing label
