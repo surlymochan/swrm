@@ -6423,6 +6423,125 @@ def apply_health_gate(backend, st, policy, args, custom_backends=(), stage="init
     return health_gate_decide(record, cfg, source, stage)
 
 
+# Guardian admission gate for `openswarm run` (M44 slice 1, #327; epic
+# #326, parent #215). Stage 1 (bin/guardian_observe.py, M42) normalizes
+# health signals into a snapshot; stage 2 (bin/guardian_admission.py,
+# M43) decides allow/pause_new for one named subject with hysteresis,
+# cooldown, an action budget and persistent manual drains. This gate
+# wires that decision into the real dispatch path: opt-in via
+# --guardian-snapshot/--guardian-subject, it runs on the final routed
+# pick (after weighted/quota routing and the health gate, so an explicit
+# --backend is gated exactly like a routed pick) and before any exec
+# attempt. pause_new dispatches nothing and never reroutes silently.
+# Unreadable/malformed inputs fail loud: a gate that cannot read its
+# snapshot must never dispatch unguarded, and unknown health is never
+# treated as free capacity. --skip-guardian bypasses one run and the
+# bypass itself is recorded. With no guardian flags the gate is off,
+# returns None, and shipped behaviour is unchanged. The gate only gates
+# new assignments: in-flight work is never touched and a manual drain
+# is never cleared here (only guardian_observe `drain --clear` clears).
+
+def guardian_admission_module():
+    module = sys.modules.get("guardian_admission")
+    if module is not None:
+        return module
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        "guardian_admission.py")
+    spec = importlib.util.spec_from_file_location("guardian_admission", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load guardian admission helper from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _guardian_load_json(path, what):
+    """(payload, error): strict JSON object load for gate inputs."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError) as error:
+        return None, f"guardian {what} {path!r} cannot be read: {error}"
+    if not isinstance(payload, dict):
+        return None, f"guardian {what} {path!r} must contain a JSON object"
+    return payload, None
+
+
+def apply_guardian_gate(args):
+    """Decide whether this run may dispatch. Returns (record, blocked).
+
+    record is None when no guardian flags are given: nothing is written
+    anywhere. Otherwise record carries the M43 decision (or the bypass /
+    input error) for result.json and the ledger; blocked is True for
+    pause_new and for unreadable inputs. Dry runs compute the decision
+    without persisting admission state, so a preview never consumes
+    hysteresis or budget.
+    """
+    snapshot_path = getattr(args, "guardian_snapshot", None)
+    subject = getattr(args, "guardian_subject", None)
+    skip = bool(getattr(args, "skip_guardian", False))
+    if not snapshot_path and not subject and not skip:
+        return None, False
+    base = {"enabled": True, "source": "flag --guardian-snapshot",
+            "subject": subject, "snapshot": snapshot_path}
+    if skip:
+        return {**base, "decision": "bypassed", "action": "bypassed",
+                "reason": "guardian gate bypassed by explicit "
+                          "--skip-guardian; no decision ran"}, False
+    if not snapshot_path or not subject:
+        error = ("--guardian-snapshot and --guardian-subject must be "
+                 "given together (subject is a kind:id key from the "
+                 "snapshot, e.g. lane:lane-1)")
+        return {**base, "decision": "error", "action": "blocked",
+                "error_class": "guardian_usage_error", "reason": error}, True
+    snapshot, error = _guardian_load_json(snapshot_path, "snapshot")
+    if error is None and not isinstance(snapshot.get("subjects"), list):
+        error = (f"guardian snapshot {snapshot_path!r} has no subjects "
+                 f"list; not a guardian-observe snapshot")
+    policy = None
+    policy_path = getattr(args, "guardian_policy", None)
+    if error is None and policy_path:
+        policy, error = _guardian_load_json(policy_path, "policy")
+    if error is not None:
+        return {**base, "decision": "error", "action": "blocked",
+                "error_class": "guardian_snapshot_unreadable",
+                "reason": error}, True
+    state_path = (getattr(args, "guardian_state", None)
+                  or os.path.join(DATA, "guardian-admission-state.json"))
+    ga = guardian_admission_module()
+    if getattr(args, "dry_run", False):
+        state = ga.load_json(state_path)
+        decision, _new_state = ga.decide(snapshot, subject, state=state,
+                                         policy=policy)
+        record = {**base, **decision, "state": state_path, "dry_run": True}
+    else:
+        decision = ga.decide_and_persist(snapshot_path, subject, state_path,
+                                         policy=policy)
+        record = {**base, **decision, "state": state_path}
+    blocked = decision["decision"] != "allow"
+    record["action"] = "blocked" if blocked else "allowed"
+    return record, blocked
+
+
+def guardian_gate_error(record):
+    """Actionable refusal text for a guardian-blocked dispatch."""
+    if record.get("decision") == "error":
+        return (f"guardian gate blocked dispatch: {record['reason']}. "
+                f"Fix the guardian inputs, or bypass explicitly with "
+                f"--skip-guardian (the bypass is recorded in the ledger "
+                f"and result.json). The gate never reroutes.")
+    reasons = "; ".join(record.get("reasons") or [])
+    return (f"guardian gate blocked dispatch: subject "
+            f"{record.get('subject')!r} is {record.get('snapshot_state')} "
+            f"and admission is pause_new — {reasons}. New assignments "
+            f"pause until the subject recovers (or a manual drain is "
+            f"cleared with guardian_observe.py drain --clear). Or bypass "
+            f"explicitly with --skip-guardian (the bypass is recorded "
+            f"in the ledger and result.json). The gate never reroutes "
+            f"and never touches in-flight work.")
+
+
 def fleet_probe_host_health(host, backend, policy, timeout_seconds, backends_file=None,
                             remote_backends_file=None):
     """Probe one backend on one fleet host — on the executor host itself
@@ -9959,6 +10078,33 @@ def cmd_run(args, policy, custom_backends=None):
             sys.exit(2)
         if health_gate_record["verdict"] != "healthy":
             print(f"health-gate: {health_gate_record['reason']}", file=sys.stderr)
+    # M44 slice 1 (#327): opt-in guardian admission gate on the final
+    # pick, after the health gate and before the dry-run branch, so a
+    # dry run shows the decision too (without persisting state). A
+    # pause_new (or unreadable guardian inputs) dispatches nothing and
+    # never reroutes: the run ends unroutable with the decision on the
+    # record, mirroring the health-gate block above. No guardian flags
+    # means no gate and no record.
+    guardian_record, guardian_blocked = apply_guardian_gate(args)
+    if guardian_record is not None:
+        routing_fields["guardian_gate"] = guardian_record
+        if guardian_blocked:
+            error = guardian_gate_error(guardian_record)
+            error_class = guardian_record.get("error_class") or "guardian_blocked"
+            out = {"id": rid, "status": "unroutable", "error_class": error_class,
+                   "error": error, "decision": decision, "scope": scope, **routing_fields}
+            set_status(rdir, state="unroutable", scope=scope)
+            append_ledger({"id": rid, "ts": NOW(), "title": title, "status": "unroutable",
+                           "decision": decision, "scope": scope, "error_class": error_class,
+                           "summary": error[:300],
+                           "card_type": card_type, "rework_of": rework_of,
+                           **exec_pass_fields(False, False, bool(getattr(args, "verify", None)), None),
+                           **routing_fields})
+            jsave(f"{rdir}/result.json", out)
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            sys.exit(2)
+        if guardian_record.get("decision") != "allow":
+            print(f"guardian-gate: {guardian_record.get('reason', '')}", file=sys.stderr)
     if args.dry_run:
         set_status(rdir, state="dry-run", scope=scope)
         print(json.dumps({"id": rid, "dry_run": True, "decision": decision, "scope": scope,
@@ -10011,6 +10157,15 @@ def cmd_run(args, policy, custom_backends=None):
         for flag in ("health_gate", "no_health_gate", "skip_health_gate"):
             if getattr(args, flag, False):
                 child.append(f"--{flag.replace('_', '-')}")
+        # M44 slice 1 (#327): same for the guardian gate — the detached
+        # child is the real dispatch, so it re-runs the gate itself.
+        for flag in ("guardian_snapshot", "guardian_subject",
+                     "guardian_state", "guardian_policy"):
+            v = getattr(args, flag, None)
+            if v:
+                child += [f"--{flag.replace('_', '-')}", str(v)]
+        if getattr(args, "skip_guardian", False):
+            child.append("--skip-guardian")
         if getattr(args, "read_only", False):
             child.append("--read-only")
         with open(f"{rdir}/run.out", "w", encoding="utf-8") as out:
@@ -24872,6 +25027,21 @@ def main():
     sp.add_argument("--skip-health-gate", action="store_true",
                     help="bypass the health gate for this run; the bypass is recorded in the ledger "
                          "and result.json (M24, #198)")
+    sp.add_argument("--guardian-snapshot", metavar="FILE",
+                    help="opt-in guardian admission gate (M44, #327): guardian-observe snapshot "
+                         "JSON; with --guardian-subject, refuse dispatch when admission for "
+                         "that subject is pause_new (down/drained/degraded/unknown/stale)")
+    sp.add_argument("--guardian-subject", metavar="KIND:ID",
+                    help="guardian subject key from the snapshot, e.g. lane:lane-1 "
+                         "(required with --guardian-snapshot)")
+    sp.add_argument("--guardian-state", metavar="FILE",
+                    help="persisted guardian admission state JSON "
+                         "(default $OPENSWARM_HOME/guardian-admission-state.json)")
+    sp.add_argument("--guardian-policy", metavar="FILE",
+                    help="optional guardian admission policy JSON (M43 policy shape)")
+    sp.add_argument("--skip-guardian", action="store_true",
+                    help="bypass the guardian gate for this run; the bypass is recorded in "
+                         "the ledger and result.json (M44, #327)")
     sp.add_argument("--read-only", action="store_true",
                     help="review task: allow status=done without repo changes or commits")
     sp.add_argument("--executor", help="optional GitHub bus executor routing label")
