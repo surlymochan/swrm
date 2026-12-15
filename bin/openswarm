@@ -2648,7 +2648,7 @@ def compute_routing_weights(entries, min_samples=8):
     for entry in entries:
         if not isinstance(entry, dict) or not entry.get("backend"):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate") or entry.get("fleet_guardian_gate"):
             # M7 slice 1 (#122) / slice 2 (#124): a batch or fleet
             # routing-decision record is not a run outcome — it must not
             # inflate run counts or pass rates. A fleet-health reap record
@@ -2818,7 +2818,7 @@ def compute_adaptive_margins(entries, policy):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate") or entry.get("fleet_guardian_gate"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -3199,7 +3199,7 @@ def compute_advice_accuracy(entries):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate") or entry.get("fleet_guardian_gate"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -3317,7 +3317,7 @@ def compute_weighted_eval(entries, margin=0.10, plan_ok=None):
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate") or entry.get("fleet_guardian_gate"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -3505,7 +3505,7 @@ def compute_gate_eval(entries, margin=0.10,
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict):
             continue
-        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate"):
+        if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate") or entry.get("fleet_guardian_gate"):
             continue
         advice = entry.get("routing_advice")
         if not isinstance(advice, dict) or not advice.get("backend"):
@@ -14770,7 +14770,7 @@ def cmd_ledger_backfill_pass(args):
                 continue
             if not isinstance(entry, dict):
                 continue
-            if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate"):
+            if entry.get("batch_routing_decision") or entry.get("fleet_routing_decision") or entry.get("fleet_health_reap") or entry.get("batch_verify_evalid") or entry.get("fleet_verify_evalid") or entry.get("fleet_health_gate") or entry.get("fleet_remote_dispatch") or entry.get("fleet_dispatch_many") or entry.get("fleet_remote_recovery") or entry.get("graph_dispatch") or entry.get("batch_guardian_gate") or entry.get("fleet_guardian_gate"):
                 # M7 slice 1 (#122) / slice 2 (#124): a batch or fleet
                 # routing-decision record is not a run outcome — backfill
                 # must not stamp exec_pass on it. Same for a fleet-health
@@ -15041,6 +15041,16 @@ def cmd_fleet(args, policy=None):
         command = args.args[1:] if args.args[:1] == ["--"] else args.args
         if not command:
             raise ValueError("fleet exec requires openswarm arguments after --")
+        if command[0] != "run" and (getattr(args, "guardian_snapshot", None)
+                                    or getattr(args, "guardian_subject", None)
+                                    or getattr(args, "skip_guardian", False)):
+            # M45 slice 2 (#333): guardian flags gate a forwarded `run`
+            # only. Passing them with any other forwarded command must
+            # fail loud, never silently forward unguarded — the exact
+            # silent-ignore gap M45 exists to close.
+            raise ValueError("guardian flags on fleet exec gate a forwarded `run` only; "
+                             f"refusing to forward {command[0]!r} with --guardian-*/--skip-guardian "
+                             "silently ignored")
         # M7 slice 2 (#124): a forwarded `run` is a fleet dispatch, so it
         # goes through weighted routing at the controller like a batch card.
         # M18 slice 1 (#173): quota-aware rerouting rides the same call.
@@ -15120,6 +15130,34 @@ def cmd_fleet(args, policy=None):
                                          parsed.card_type, parsed.scope, gate_record, gate_blocked)
             if gate_blocked:
                 error = health_gate_error(gate_record)
+                print(error, file=sys.stderr)
+                raise ValueError(error)
+            # M45 slice 2 (#333): guardian admission gate before forward,
+            # after the health gate (same order as single `run` and batch
+            # cards). Reuses apply_guardian_gate — the exact M44 decision
+            # path — at the controller, so pause_new / unreadable inputs
+            # refuse the forward with a recorded decision and no exec
+            # attempt on any host; the run is never silently rerouted and
+            # in-flight work is never touched. The flags live on the fleet
+            # exec invocation (before the host, like --timeout) and are
+            # NOT forwarded: the controller gate already decided, and
+            # forcing them on remotely would override the executor host's
+            # own posture. No guardian flags means (None, False), nothing
+            # is read, and forwarding stays byte-identical. A forwarded
+            # dry run computes the decision without persisting admission
+            # state and, when allowed, writes no ledger record (it
+            # dispatches nothing); a blocked dry run is refused and
+            # recorded, mirroring the health gate above.
+            guardian_args = argparse.Namespace(
+                **{**vars(args), "dry_run": parsed.dry_run})
+            guardian_record, guardian_blocked = apply_guardian_gate(guardian_args)
+            if guardian_record is not None and (guardian_blocked or not parsed.dry_run):
+                guardian_entry_id = f"fleet-{host['name']}-{uuid.uuid4().hex[:8]}"
+                fleet_record_guardian_gate(host["name"], guardian_entry_id, eff_backend,
+                                           eff_model, parsed.card_type, parsed.scope,
+                                           guardian_record, guardian_blocked)
+            if guardian_blocked:
+                error = guardian_gate_error(guardian_record)
                 print(error, file=sys.stderr)
                 raise ValueError(error)
         if command[0] == "watch":
@@ -17503,6 +17541,40 @@ def fleet_record_health_gate(host, entry_id, backend, model, card_type, scope, r
         append_ledger(entry)
     except OSError as error:
         print(f"openswarm: warning: could not record health gate for fleet "
+              f"{host} in ledger: {error}", file=sys.stderr)
+
+
+def fleet_record_guardian_gate(host, entry_id, backend, model, card_type, scope, record, blocked,
+                               run_id=None):
+    """Ledger entry for one `fleet exec` run's guardian-gate decision (M45 slice 2, #333).
+
+    Mirrors fleet_record_health_gate: the controller ledger is where
+    fleet dispatch decisions are read, so the admission verdict —
+    allow/bypassed (status dispatched) or pause_new / unreadable inputs
+    (status blocked, blocked_by guardian-gate, reason + full gate
+    record) — is recorded here before the forward, so no remote run
+    exists yet to join to. The entry is flagged fleet_guardian_gate so
+    routing-stat readers and the ledger backfill-pass skip it: it is a
+    decision record, not a run outcome, and must not inflate run counts
+    or pass rates. A ledger write failure must not fail the exec, so it
+    is reported and the forwarded stdout (or the refusal error) stays
+    authoritative.
+    """
+    try:
+        entry = {"id": entry_id, "run_id": run_id, "ts": NOW(),
+                 "title": f"fleet {host} guardian gate {record['decision']}",
+                 "status": "blocked" if blocked else "dispatched", "host": host,
+                 "backend": backend, "model": model,
+                 "card_type": card_type, "scope": scope,
+                 "fleet_guardian_gate": True, "guardian_gate": record, "seconds": None}
+        if blocked:
+            entry.update({"blocked_by": "guardian-gate",
+                          "blocked_reason": guardian_gate_error(record),
+                          "error_class": record.get("error_class") or "guardian_blocked",
+                          "summary": guardian_gate_error(record)[:300]})
+        append_ledger(entry)
+    except OSError as error:
+        print(f"openswarm: warning: could not record guardian gate for fleet "
               f"{host} in ledger: {error}", file=sys.stderr)
 
 
@@ -25349,6 +25421,24 @@ def main():
     fp.add_argument("--skip-health-gate", action="store_true",
                     help="bypass the health gate for a forwarded `run`; the bypass is recorded in the "
                          "controller ledger (M25, #204)")
+    fp.add_argument("--guardian-snapshot", metavar="FILE",
+                    help="opt-in guardian admission gate for a forwarded `run` (M45, #333): "
+                         "guardian-observe snapshot JSON; with --guardian-subject, the run is "
+                         "refused before forwarding when admission for that subject is "
+                         "pause_new (down/drained/degraded/unknown/stale) or the inputs are "
+                         "unreadable; flags go before the host, like --timeout, and are not "
+                         "forwarded to the remote run")
+    fp.add_argument("--guardian-subject", metavar="KIND:ID",
+                    help="guardian subject key from the snapshot, e.g. lane:lane-1 "
+                         "(required with --guardian-snapshot)")
+    fp.add_argument("--guardian-state", metavar="FILE",
+                    help="persisted guardian admission state JSON "
+                         "(default $OPENSWARM_HOME/guardian-admission-state.json)")
+    fp.add_argument("--guardian-policy", metavar="FILE",
+                    help="optional guardian admission policy JSON (M43 policy shape)")
+    fp.add_argument("--skip-guardian", action="store_true",
+                    help="bypass the guardian gate for a forwarded `run`; the bypass is recorded "
+                         "in the controller ledger (M45, #333)")
     fp.add_argument("host")
     fp.add_argument("args", nargs=argparse.REMAINDER)
     fp = fleet_sub.add_parser("ledger", help="collect ledgers from fleet hosts")
