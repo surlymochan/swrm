@@ -20236,6 +20236,27 @@ def validate_intake_policy(policy):
         if budget is not None and (not isinstance(budget, (int, float))
                                    or isinstance(budget, bool) or budget <= 0):
             raise ValueError(f"intake policy dispatch.budget_minutes must be a positive number, got {budget!r}")
+        # M46 slice 1 (#337): optional guardian admission gate for the
+        # intake dispatch paths. Absent (or empty) means ungated, exactly
+        # as before. When present it is strict: unknown keys are refused
+        # loudly (a typo must never silently disable the gate), path /
+        # subject values are non-empty strings or null, and skip is a
+        # boolean. snapshot+subject pairing is enforced by the gate
+        # itself (apply_guardian_gate usage error blocks dispatch),
+        # mirroring the --guardian-* flag semantics.
+        guardian = dispatch.get("guardian")
+        if guardian is not None:
+            if not isinstance(guardian, dict):
+                raise ValueError("intake policy dispatch.guardian must be an object")
+            for key in guardian:
+                if key not in ("snapshot", "subject", "state", "policy", "skip"):
+                    raise ValueError(f"intake policy dispatch.guardian has unknown key {key!r}")
+            for key in ("snapshot", "subject", "state", "policy"):
+                value = guardian.get(key)
+                if value is not None and (not isinstance(value, str) or not value):
+                    raise ValueError(f"intake policy dispatch.guardian.{key} must be a non-empty string or null")
+            if not isinstance(guardian.get("skip", False), bool):
+                raise ValueError("intake policy dispatch.guardian.skip must be a boolean")
     assessment = policy.get("assessment")
     if assessment is not None:
         if not isinstance(assessment, dict):
@@ -21235,6 +21256,19 @@ def intake_ingest_trigger(raw_trigger, policy=None, data_dir=None, now=None,
             result["dispatch_error"] = str(error)[:500]
             result["dispatch_note"] = f"dispatch failed: {error}"
             return result
+        # M46 slice 1 (#337): a guardian-blocked dispatch created no
+        # Assignment (caps unconsumed), started no exec and posts
+        # nothing to the Channel; the block is already on the intake
+        # ledger and the Ticket/Decision record.
+        if dispatch.get("guardian_gate") is not None:
+            result["guardian_gate"] = dispatch["guardian_gate"]
+        if dispatch.get("guardian_blocked"):
+            result["dispatched"] = False
+            result["guardian_blocked"] = True
+            result["dispatch_note"] = (
+                "guardian gate blocked dispatch: "
+                f"{intake_guardian_blocked_error(dispatch['guardian_gate'])}")
+            return result
         if mode == "batch":
             # M30 slice 1 (#247): no Channel post for a batch dispatch
             # yet -- the batch summary is the record (slice 2 adds the
@@ -21374,6 +21408,12 @@ def cmd_intake_policy(args, data_dir=None):
         print(f"  dispatch mode={dispatch['mode']} backend={dispatch['backend'] or 'routed (no --backend)'} "
               f"budget_minutes={dispatch['budget_minutes']} "
               f"backends_file={dispatch['backends_file'] or '-'} verify={dispatch['verify'] or '-'}")
+        if dispatch["guardian"]:
+            guardian = dispatch["guardian"]
+            print(f"  dispatch guardian snapshot={guardian['snapshot'] or '-'} "
+                  f"subject={guardian['subject'] or '-'} "
+                  f"state={guardian['state'] or '-'} "
+                  f"policy={guardian['policy'] or '-'} skip={guardian['skip']}")
         assess_cfg = intake_assessment_config(policy)
         print(f"  assessment command={' '.join(assess_cfg['command']) if assess_cfg['command'] else 'default (deterministic rules)'} "
               f"timeout_seconds={assess_cfg['timeout_seconds']}")
@@ -21554,13 +21594,24 @@ def intake_dispatch_config(policy):
     budget = cfg.get("budget_minutes", INTAKE_DISPATCH_BUDGET_MINUTES)
     if not isinstance(budget, (int, float)) or isinstance(budget, bool) or budget <= 0:
         raise ValueError(f"intake policy dispatch.budget_minutes must be a positive number, got {budget!r}")
+    guardian = cfg.get("guardian")
+    if guardian is not None and not isinstance(guardian, dict):
+        raise ValueError("intake policy dispatch.guardian must be an object")
     return {"backend": cfg.get("backend"),
             "backends_file": cfg.get("backends_file"),
             "verify": cfg.get("verify"),
             "budget_minutes": budget,
             # M30 slice 1 (#247): "run" (default) or "batch". A missing
             # key means "run": shipped behaviour is unchanged.
-            "mode": cfg.get("mode", "run")}
+            "mode": cfg.get("mode", "run"),
+            # M46 slice 1 (#337): optional guardian gate config, None
+            # when unconfigured (ungated, shipped behaviour unchanged).
+            "guardian": ({"snapshot": guardian.get("snapshot"),
+                          "subject": guardian.get("subject"),
+                          "state": guardian.get("state"),
+                          "policy": guardian.get("policy"),
+                          "skip": bool(guardian.get("skip", False))}
+                         if guardian else None)}
 
 
 def intake_assessment_config(policy):
@@ -21878,6 +21929,91 @@ def intake_assess_trigger(trigger, decision, state=None, data_dir=None,
 
 # -- Real dispatch (through the existing `run` path) ---------------------
 
+# ---------------------------------------------------------------- intake M46 slice 1 (#337): guardian gate
+#
+# The automatic intake entry points were the last ungated dispatch
+# paths: M44 gated single `run`, M45 batch/graph/fleet exec, but an
+# accepted Mandate still dispatched through intake even when the
+# subject was drained / pause_new. policy.dispatch.guardian (optional;
+# absent = ungated, byte-identical behaviour) wires the exact M44
+# decision (apply_guardian_gate) into all three intake modes, before
+# any Assignment exists -- so a blocked dispatch starts no exec, never
+# reroutes, and consumes no per-thread caps (caps count Assignments).
+# The decision record (allow / bypassed / blocked, with reason and the
+# snapshot/subject/state evidence pointers) lands in the intake ledger
+# and on the Ticket + Decision; skip=true is the explicit, recorded
+# bypass. A manual drain is never cleared here.
+
+def intake_guardian_gate(policy, data_dir=None):
+    """(record, blocked) for the intake guardian gate. (None, False)
+    when dispatch.guardian is unconfigured: nothing is read or
+    written. Otherwise reuses apply_guardian_gate verbatim (same
+    pause_new / unreadable-input / bypass semantics as M44/M45); only
+    the source label and bypass wording name the policy key instead of
+    the CLI flag. The admission state defaults under the intake
+    data_dir when one is given, else the M44 default location."""
+    cfg = intake_dispatch_config(policy)
+    guardian = cfg["guardian"]
+    if not guardian:
+        return None, False
+    state_path = guardian["state"]
+    if not state_path and data_dir:
+        state_path = os.path.join(os.path.abspath(data_dir),
+                                  "guardian-admission-state.json")
+    record, blocked = apply_guardian_gate(argparse.Namespace(
+        guardian_snapshot=guardian["snapshot"],
+        guardian_subject=guardian["subject"],
+        guardian_state=state_path,
+        guardian_policy=guardian["policy"],
+        skip_guardian=guardian["skip"]))
+    if record is not None:
+        record["source"] = "intake policy dispatch.guardian"
+        if record.get("decision") == "bypassed":
+            record["reason"] = ("guardian gate bypassed by explicit "
+                                "dispatch.guardian.skip=true; no decision ran")
+    return record, blocked
+
+
+def intake_guardian_blocked_error(record):
+    """Refusal text for a guardian-blocked intake dispatch: the M44
+    wording, naming the policy bypass instead of the CLI flag."""
+    return (guardian_gate_error(record)
+            .replace("--skip-guardian", "dispatch.guardian.skip=true")
+            .replace("the ledger and result.json",
+                     "the intake ledger and ticket decision"))
+
+
+def intake_record_guardian_gate(ticket, trigger, decision, mode, record,
+                                blocked, data_dir=None):
+    """Persist one intake guardian decision: intake ledger entry
+    (blocked gets its own kind, mirroring intake_health_gate_blocked;
+    allow/bypass are recorded too, so the bypass is explicit), the
+    Ticket record in intake state, and the Decision dict the caller
+    returns. Evidence pointers are the snapshot/subject/state paths
+    already carried on the record. Returns the ledger entry."""
+    entry = append_intake_ledger({
+        "kind": ("intake_guardian_gate_blocked" if blocked
+                 else "intake_guardian_gate"),
+        "trigger_id": trigger["id"], "ticket_id": ticket["id"],
+        "thread": intake_thread_key(trigger["thread"]),
+        "dispatch_mode": mode, "guardian_gate": record,
+        "blocked": blocked,
+        "reason": (intake_guardian_blocked_error(record) if blocked
+                   else record.get("reason"))}, data_dir)
+    if isinstance(decision, dict):
+        decision["guardian_gate"] = record
+    state = load_intake_state(data_dir)
+    changed = False
+    for stored in state.get("tickets") or []:
+        if stored.get("id") == ticket["id"]:
+            stored["guardian_gate"] = record
+            changed = True
+    if changed:
+        save_intake_state(state, data_dir)
+    ticket["guardian_gate"] = record
+    return entry
+
+
 def intake_dispatch_task_text(ticket, trigger):
     """Task text handed to the executor: the Trigger body plus its ticket
     and thread context. The body itself carries the deliverable (the
@@ -21971,6 +22107,17 @@ def intake_dispatch(ticket, trigger, decision, policy=None, data_dir=None,
     if any(a.get("ticket_id") == ticket["id"] for a in state.get("assignments") or []):
         raise ValueError(f"ticket {ticket['id']} already has an assignment; "
                          "refusing a second dispatch")
+    # M46 slice 1 (#337): guardian gate before any Assignment exists,
+    # so a blocked dispatch starts no exec and consumes no caps.
+    guardian_record, guardian_blocked = intake_guardian_gate(policy, data_dir)
+    if guardian_record is not None:
+        intake_record_guardian_gate(ticket, trigger, decision, "run",
+                                    guardian_record, guardian_blocked, data_dir)
+        if guardian_blocked:
+            return {"assignment": None, "run_id": None, "status": "blocked",
+                    "result": None, "guardian_blocked": True,
+                    "guardian_gate": guardian_record}
+        state = load_intake_state(data_dir)
     assignment = new_intake_assignment(ticket, executor,
                                        budget_minutes=cfg["budget_minutes"])
     state["assignments"].append(assignment)
@@ -22015,8 +22162,12 @@ def intake_dispatch(ticket, trigger, decision, policy=None, data_dir=None,
                           "ticket_id": ticket["id"], "assignment_id": assignment["id"],
                           "run_id": outcome["run_id"], "status": outcome.get("status")},
                          data_dir)
-    return {"assignment": ended, "run_id": outcome["run_id"],
-            "status": outcome.get("status"), "result": outcome.get("result")}
+    outcome_record = {"assignment": ended, "run_id": outcome["run_id"],
+                      "status": outcome.get("status"),
+                      "result": outcome.get("result")}
+    if guardian_record is not None:
+        outcome_record["guardian_gate"] = guardian_record
+    return outcome_record
 
 
 # ---------------------------------------------------------------- intake M30 slice 1 (#247): batch path
@@ -22153,6 +22304,17 @@ def intake_dispatch_batch(ticket, trigger, decision, policy=None, data_dir=None,
     if any(a.get("ticket_id") == ticket["id"] for a in state.get("assignments") or []):
         raise ValueError(f"ticket {ticket['id']} already has an assignment; "
                          "refusing a second dispatch")
+    # M46 slice 1 (#337): guardian gate before any Assignment or card
+    # exists, so a blocked dispatch starts no exec and consumes no caps.
+    guardian_record, guardian_blocked = intake_guardian_gate(policy, data_dir)
+    if guardian_record is not None:
+        intake_record_guardian_gate(ticket, trigger, decision, "batch",
+                                    guardian_record, guardian_blocked, data_dir)
+        if guardian_blocked:
+            return {"assignment": None, "batch_id": None, "status": "blocked",
+                    "summary": None, "guardian_blocked": True,
+                    "guardian_gate": guardian_record}
+        state = load_intake_state(data_dir)
     base_dir = os.path.dirname(intake_paths(data_dir)["state"])
     cards_dir = os.path.join(base_dir, "intake-batches", safe_id(ticket["id"]), "cards")
     assignment = new_intake_assignment(ticket, executor,
@@ -22219,8 +22381,11 @@ def intake_dispatch_batch(ticket, trigger, decision, policy=None, data_dir=None,
         append_intake_ledger({"kind": "intake_batch_card_result", "trigger_id": trigger["id"],
                               "ticket_id": ticket["id"], "batch_id": outcome["batch_id"],
                               **row}, data_dir)
-    return {"assignment": ended, "batch_id": outcome["batch_id"],
-            "status": outcome.get("status"), "summary": summary}
+    outcome_record = {"assignment": ended, "batch_id": outcome["batch_id"],
+                      "status": outcome.get("status"), "summary": summary}
+    if guardian_record is not None:
+        outcome_record["guardian_gate"] = guardian_record
+    return outcome_record
 
 
 def run_openswarm_batch(ticket, trigger, decision, policy, data_dir, cards_dir, cwd):
@@ -22367,6 +22532,18 @@ def intake_dispatch_fleet(ticket, trigger, decision, policy=None, data_dir=None,
     if any(a.get("ticket_id") == ticket["id"] for a in state.get("assignments") or []):
         raise ValueError(f"ticket {ticket['id']} already has an assignment; "
                          "refusing a second dispatch")
+    # M46 slice 1 (#337): guardian gate before any Assignment or card
+    # exists, so a blocked dispatch starts no exec and consumes no caps.
+    guardian_record, guardian_blocked = intake_guardian_gate(policy, data_dir)
+    if guardian_record is not None:
+        intake_record_guardian_gate(ticket, trigger, decision, "fleet",
+                                    guardian_record, guardian_blocked, data_dir)
+        if guardian_blocked:
+            return {"assignment": None, "fleet_id": None, "run_id": None,
+                    "status": "blocked", "summary": None,
+                    "guardian_blocked": True,
+                    "guardian_gate": guardian_record}
+        state = load_intake_state(data_dir)
     base_dir = os.path.dirname(intake_paths(data_dir)["state"])
     cards_dir = os.path.join(base_dir, "intake-fleets", safe_id(ticket["id"]), "cards")
     assignment = new_intake_assignment(ticket, executor,
@@ -22435,8 +22612,12 @@ def intake_dispatch_fleet(ticket, trigger, decision, policy=None, data_dir=None,
                               "ticket_id": ticket["id"], "fleet_id": outcome["fleet_id"],
                               **row}, data_dir)
     first_run = next((r["run_id"] for r in rows if r.get("run_id")), None)
-    return {"assignment": ended, "fleet_id": outcome["fleet_id"],
-            "run_id": first_run, "status": outcome.get("status"), "summary": summary}
+    outcome_record = {"assignment": ended, "fleet_id": outcome["fleet_id"],
+                      "run_id": first_run, "status": outcome.get("status"),
+                      "summary": summary}
+    if guardian_record is not None:
+        outcome_record["guardian_gate"] = guardian_record
+    return outcome_record
 
 
 def fleet_save(summary):
