@@ -1,0 +1,188 @@
+"""M47 slice 1 (#342): guardian recovery timeline + notification dedup.
+
+Stages 1-5 write a durable guardian record at every gated entry point;
+this aggregator turns those records into per-subject pause episodes and
+deduped notifications without writing anything.
+
+Run: python3 -m unittest tests.test_guardian_timeline
+"""
+
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_module():
+    path = os.path.join(ROOT, "bin", "guardian_timeline.py")
+    spec = importlib.util.spec_from_file_location("guardian_timeline", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gt = load_module()
+
+
+def entry(subject="lane:lane-1", decision="pause_new", state="drained",
+          ts=1000.0, **flags):
+    record = {"subject": subject, "decision": decision,
+              "snapshot_state": state, "decided_at": ts}
+    row = {"id": "run-x", "ts": ts, "guardian_gate": record}
+    row.update(flags)
+    return row
+
+
+class TimelineCase(unittest.TestCase):
+    def ledger(self, rows):
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(row if isinstance(row, str)
+                             else json.dumps(row))
+                handle.write("\n")
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def subject(self, timeline, name="lane:lane-1"):
+        matches = [s for s in timeline["subjects"] if s["subject"] == name]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
+
+class TestDedup(TimelineCase):
+    def test_storm_collapses_to_one_notification(self):
+        rows = [entry(ts=1000.0 + i) for i in range(100)]
+        timeline = gt.build_timeline([self.ledger(rows)])
+        subject = self.subject(timeline)
+        self.assertEqual(len(subject["notifications"]), 1)
+        note = subject["notifications"][0]
+        self.assertEqual(note["repeats"], 100)
+        self.assertEqual(note["first_ts"], 1000.0)
+        self.assertEqual(note["last_ts"], 1099.0)
+        self.assertTrue(note["fingerprint"])
+        self.assertEqual(subject["totals"]["pause_new"], 100)
+
+    def test_state_change_breaks_dedup(self):
+        rows = [entry(ts=1000.0), entry(ts=1010.0, state="down"),
+                entry(ts=1020.0, state="down")]
+        subject = self.subject(gt.build_timeline([self.ledger(rows)]))
+        self.assertEqual(
+            [(n["snapshot_state"], n["repeats"])
+             for n in subject["notifications"]],
+            [("drained", 1), ("down", 2)])
+
+
+class TestEpisodes(TimelineCase):
+    def test_closed_episode_duration_and_counts(self):
+        rows = [entry(ts=1000.0),
+                entry(ts=1100.0, decision="bypassed", state=None),
+                entry(ts=1200.0),
+                entry(ts=1600.0, decision="allow", state="ok")]
+        subject = self.subject(gt.build_timeline([self.ledger(rows)]))
+        self.assertEqual(len(subject["pause_episodes"]), 1)
+        episode = subject["pause_episodes"][0]
+        self.assertFalse(episode["open"])
+        self.assertEqual(episode["duration_seconds"], 600.0)
+        self.assertEqual(episode["blocked"], 2)
+        self.assertEqual(episode["bypassed"], 1)
+        self.assertEqual(subject["current_decision"], "allow")
+
+    def test_open_episode_never_silently_closed(self):
+        rows = [entry(ts=1000.0), entry(ts=1100.0, decision="error",
+                                        state=None)]
+        subject = self.subject(gt.build_timeline([self.ledger(rows)]))
+        episode = subject["pause_episodes"][0]
+        self.assertTrue(episode["open"])
+        self.assertIsNone(episode["ended_at"])
+        self.assertIsNone(episode["duration_seconds"])
+        self.assertEqual(subject["current_decision"], "pause_new")
+
+    def test_error_does_not_open_episode(self):
+        rows = [entry(ts=1000.0, decision="error", state=None)]
+        subject = self.subject(gt.build_timeline([self.ledger(rows)]))
+        self.assertEqual(subject["pause_episodes"], [])
+        self.assertEqual(subject["totals"]["error"], 1)
+        self.assertIsNone(subject["current_decision"])
+
+    def test_two_episodes(self):
+        rows = [entry(ts=1000.0),
+                entry(ts=1100.0, decision="allow", state="ok"),
+                entry(ts=2000.0, state="down")]
+        subject = self.subject(gt.build_timeline([self.ledger(rows)]))
+        self.assertEqual(len(subject["pause_episodes"]), 2)
+        self.assertFalse(subject["pause_episodes"][0]["open"])
+        self.assertTrue(subject["pause_episodes"][1]["open"])
+        self.assertEqual(subject["pause_episodes"][1]["snapshot_states"],
+                         ["down"])
+
+
+class TestAttribution(TimelineCase):
+    def test_entry_points(self):
+        rows = [
+            entry(ts=1000.0),
+            entry(ts=1010.0, batch_guardian_gate=True),
+            entry(ts=1020.0, fleet_guardian_gate=True),
+            entry(ts=1030.0, kind="intake_guardian_gate_blocked"),
+            entry(ts=1040.0, kind="intake_guardian_gate",
+                  decision="allow", state="ok"),
+        ]
+        subject = self.subject(gt.build_timeline([self.ledger(rows)]))
+        by_point = subject["by_entry_point"]
+        self.assertEqual(by_point["run"]["pause_new"], 1)
+        self.assertEqual(by_point["batch"]["pause_new"], 1)
+        self.assertEqual(by_point["fleet"]["pause_new"], 1)
+        self.assertEqual(by_point["intake"]["pause_new"], 1)
+        self.assertEqual(by_point["intake"]["allow"], 1)
+
+    def test_malformed_and_non_guardian_counted(self):
+        rows = [entry(ts=1000.0), "{not json", {"id": "plain", "ts": 1},
+                {"guardian_gate": {"decision": "bogus"}}, ""]
+        timeline = gt.build_timeline([self.ledger(rows)])
+        self.assertEqual(timeline["totals"]["malformed_lines"], 1)
+        self.assertEqual(timeline["totals"]["guardian_events"], 1)
+        self.assertEqual(timeline["inputs"][0]["non_guardian"], 2)
+
+    def test_subject_filter_and_window(self):
+        rows = [entry(ts=1000.0),
+                entry(ts=2000.0, subject="lane:lane-2"),
+                entry(ts=3000.0, decision="allow", state="ok")]
+        timeline = gt.build_timeline([self.ledger(rows)],
+                                     subject="lane:lane-1", until=2500.0)
+        self.assertEqual([s["subject"] for s in timeline["subjects"]],
+                         ["lane:lane-1"])
+        self.assertEqual(timeline["totals"]["events_in_window"], 1)
+        self.assertTrue(
+            self.subject(timeline)["pause_episodes"][0]["open"])
+
+    def test_state_wins_for_current_decision(self):
+        rows = [entry(ts=1000.0, decision="allow", state="ok")]
+        state = {"schema": "guardian-admission-state/1",
+                 "subjects": {"lane:lane-1": {"decision": "pause_new"}}}
+        subject = self.subject(gt.build_timeline([self.ledger(rows)],
+                                                 state=state))
+        self.assertEqual(subject["current_decision"], "pause_new")
+
+    def test_multiple_ledgers_merge_in_time_order(self):
+        first = self.ledger([entry(ts=2000.0, decision="allow",
+                                   state="ok")])
+        second = self.ledger([entry(ts=1000.0)])
+        subject = self.subject(gt.build_timeline([first, second]))
+        episode = subject["pause_episodes"][0]
+        self.assertEqual(episode["duration_seconds"], 1000.0)
+
+
+class TestCli(TimelineCase):
+    def test_unreadable_ledger_fails_loud(self):
+        self.assertEqual(gt.main(["--ledger", "/nonexistent/x.jsonl"]), 2)
+
+    def test_cli_happy_path(self):
+        path = self.ledger([entry(ts=1000.0)])
+        self.assertEqual(gt.main(["--ledger", path]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
