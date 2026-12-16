@@ -24927,7 +24927,29 @@ MCP_TOOLS = [
                                     "skip_health_gate": {"type": "boolean",
                                                          "description": "Bypass the pre-dispatch backend health gate "
                                                                         "(default false; the bypass is recorded in the "
-                                                                        "ledger and result.json, same as the CLI flag)."}},
+                                                                        "ledger and result.json, same as the CLI flag)."},
+                                    "guardian": {"type": "object",
+                                                 "description": "Optional guardian admission gate (M46, #338): "
+                                                                "{snapshot, subject, state, policy, skip}, same "
+                                                                "semantics as the --guardian-* CLI flags. "
+                                                                "snapshot+subject gate the dispatch (pause_new / "
+                                                                "drained / unreadable inputs refuse, never reroute); "
+                                                                "skip=true is the explicit recorded bypass. "
+                                                                "Absent or empty means ungated, exactly as before. "
+                                                                "The decision record lands in the run ledger and "
+                                                                "result.json.",
+                                                 "properties": {
+                                                     "snapshot": {"type": ["string", "null"],
+                                                                  "description": "guardian-observe snapshot JSON path."},
+                                                     "subject": {"type": ["string", "null"],
+                                                                 "description": "Guardian subject key, e.g. lane:lane-1."},
+                                                     "state": {"type": ["string", "null"],
+                                                               "description": "Persisted admission state JSON path."},
+                                                     "policy": {"type": ["string", "null"],
+                                                                "description": "Optional admission policy JSON path."},
+                                                     "skip": {"type": "boolean",
+                                                              "description": "Explicit bypass (default false); recorded."}},
+                                                 "additionalProperties": False}},
                      "required": ["task"],
                      "additionalProperties": False}},
     {"name": "query",
@@ -24990,7 +25012,46 @@ def _mcp_check_args(tool, arguments):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"argument {key!r} for tool {tool['name']!r} must be a number > 0, "
                                  f"got {value!r}")
+        elif kind == "object" and key == "guardian":
+            _mcp_check_guardian(value)
     return arguments
+
+
+def _mcp_check_guardian(guardian):
+    """Strict validation for the dispatch tool's optional guardian input
+    (M46 slice 2, #338), mirroring the intake dispatch.guardian rules:
+    unknown keys are refused loudly (a typo must never silently disable
+    the gate), path/subject values are non-empty strings or null, skip
+    is a boolean. Absent/empty (or only nulls + skip=false) means
+    ungated. snapshot/subject pairing is enforced by the gate itself
+    (apply_guardian_gate usage error blocks dispatch, recorded in the
+    run ledger/result), exactly like the --guardian-* flags; but a
+    state/policy with nothing to gate is refused here, because the
+    child gate would otherwise see no snapshot/subject/skip and
+    dispatch silently ungated."""
+    if not isinstance(guardian, dict):
+        raise ValueError("argument 'guardian' for tool 'dispatch' must be an object "
+                         "{snapshot, subject, state, policy, skip}, got "
+                         f"{type(guardian).__name__}")
+    for key in guardian:
+        if key not in ("snapshot", "subject", "state", "policy", "skip"):
+            raise ValueError(f"argument 'guardian' for tool 'dispatch' has unknown key {key!r}; "
+                             "allowed keys are: policy, skip, snapshot, state, subject")
+    for key in ("snapshot", "subject", "state", "policy"):
+        value = guardian.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"argument 'guardian.{key}' for tool 'dispatch' must be a "
+                             f"non-empty string or null, got {value!r}")
+    if not isinstance(guardian.get("skip", False), bool):
+        raise ValueError("argument 'guardian.skip' for tool 'dispatch' must be true or false, "
+                         f"got {guardian.get('skip')!r}")
+    if (guardian.get("state") or guardian.get("policy")) and not (
+            guardian.get("snapshot") or guardian.get("subject")
+            or guardian.get("skip")):
+        raise ValueError("argument 'guardian' for tool 'dispatch' sets state/policy but no "
+                         "snapshot/subject/skip: nothing would be gated; pass snapshot+subject "
+                         "to gate, skip=true to bypass explicitly, or omit guardian entirely")
+    return guardian
 
 
 def mcp_tool_dispatch(arguments, policy):
@@ -25014,6 +25075,23 @@ def mcp_tool_dispatch(arguments, policy):
         child += ["--dry-run"]
     if arguments.get("skip_health_gate"):
         child += ["--skip-health-gate"]
+    # M46 slice 2 (#338): optional guardian admission gate. The flags
+    # travel to the child `run` (the real dispatch), so the exact M44
+    # decision (apply_guardian_gate) runs exactly once, before any exec
+    # attempt: pause_new / drained / unreadable inputs end the run
+    # unroutable with no exec and no reroute, skip=true is the explicit
+    # bypass, and every configured decision (allow / bypassed / blocked)
+    # is recorded in the run ledger and result.json. Absent/empty
+    # guardian forwards nothing: behaviour is byte-identical to before.
+    # A manual drain is never cleared here.
+    guardian = arguments.get("guardian")
+    if guardian:
+        _mcp_check_guardian(guardian)
+        for key in ("snapshot", "subject", "state", "policy"):
+            if guardian.get(key):
+                child += [f"--guardian-{key}", guardian[key]]
+        if guardian.get("skip"):
+            child.append("--skip-guardian")
     try:
         proc = subprocess.run(child, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     except OSError as error:
