@@ -22,6 +22,7 @@ def load(name):
 
 sampler = load("guardian_host_sample")
 observe = load("guardian_observe")
+admission = load("guardian_admission")
 
 Usage = namedtuple("Usage", "total used free")
 NOW = 1_730_000_000.0
@@ -234,6 +235,164 @@ class CliTests(unittest.TestCase):
             self.assertEqual(payload["observations"][0]["id"], "ci-host")
             with open(out, encoding="utf-8") as handle:
                 self.assertEqual(json.load(handle), payload)
+
+
+class CollectorTests(unittest.TestCase):
+    def test_interval_and_count_clamps(self):
+        self.assertEqual(sampler.clamp_interval(99999), 3600.0)
+        self.assertEqual(sampler.clamp_interval(-5), 0.0)
+        self.assertEqual(sampler.clamp_interval("junk"), 60.0)
+        self.assertEqual(sampler.clamp_interval(float("nan")), 60.0)
+        self.assertEqual(sampler.clamp_max_samples(99999), 1000)
+        self.assertEqual(sampler.clamp_max_samples(0), 1)
+        self.assertEqual(sampler.clamp_max_samples("junk"), 1)
+
+    def test_total_span_cap(self):
+        # 3600s interval: span cap 86400 -> at most 25 samples.
+        self.assertEqual(sampler.effective_sample_count(3600, 1000), 25)
+        self.assertEqual(sampler.effective_sample_count(60, 1000), 1000)
+        self.assertEqual(sampler.effective_sample_count(0, 1000), 1000)
+
+    def test_collect_is_bounded_and_sleeps_between_only(self):
+        sleeps, seen = [], []
+        counter = iter(range(100))
+
+        def sample_fn():
+            return {"kind": "resource", "id": "h", "ts": next(counter)}
+
+        out = sampler.collect_samples(
+            sample_fn, interval=99999, max_samples=3,
+            sleep=sleeps.append,
+            on_sample=lambda obs, i: seen.append((obs["ts"], i)))
+        self.assertEqual([o["ts"] for o in out], [0, 1, 2])
+        self.assertEqual(sleeps, [3600.0, 3600.0])  # clamped, not after last
+        self.assertEqual(seen, [(0, 0), (1, 1), (2, 2)])
+
+    def test_collect_single_sample_no_sleep(self):
+        sleeps = []
+        out = sampler.collect_samples(lambda: {"ts": 1}, interval=10,
+                                      max_samples=1, sleep=sleeps.append)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(sleeps, [])
+
+
+class MergeTests(unittest.TestCase):
+    def test_merge_preserves_other_subjects_and_keeps_freshest(self):
+        existing = {"observations": [
+            {"kind": "lane", "id": "lane-1", "ts": NOW, "status": "running"},
+            {"kind": "resource", "id": "h", "ts": NOW, "mem_pct": 50.0},
+            {"note": "keyless entry kept"},
+        ]}
+        merged = sampler.merge_observations(existing, [
+            {"kind": "resource", "id": "h", "ts": NOW + 60, "mem_pct": 96.0},
+            {"kind": "provider", "id": "p", "ts": NOW, "quota_remaining": 5},
+        ])
+        by_key = {(o.get("kind"), o.get("id")): o
+                  for o in merged["observations"]}
+        self.assertEqual(by_key[("lane", "lane-1")]["status"], "running")
+        self.assertEqual(by_key[("resource", "h")]["mem_pct"], 96.0)
+        self.assertIn(("provider", "p"), by_key)
+        self.assertIn({"note": "keyless entry kept"}, merged["observations"])
+        self.assertEqual(len(merged["observations"]), 4)
+
+    def test_merge_older_sample_does_not_displace_fresher(self):
+        existing = [{"kind": "resource", "id": "h", "ts": NOW + 60,
+                     "mem_pct": 96.0}]
+        merged = sampler.merge_observations(existing, [
+            {"kind": "resource", "id": "h", "ts": NOW, "mem_pct": 10.0}])
+        self.assertEqual(merged["observations"][0]["mem_pct"], 96.0)
+
+    def test_merge_into_file_and_malformed_target_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "obs.json")
+            sampler.merge_into_file(target, [
+                {"kind": "lane", "id": "l1", "ts": NOW, "status": "idle"}])
+            payload = sampler.merge_into_file(target, [
+                {"kind": "resource", "id": "h", "ts": NOW, "mem_pct": 40.0}])
+            self.assertEqual(len(payload["observations"]), 2)
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("{not json")
+            with self.assertRaises(ValueError):
+                sampler.merge_into_file(target, [
+                    {"kind": "resource", "id": "h", "ts": NOW}])
+            with open(target, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "{not json")
+
+
+class DegradationRecoveryChainTests(unittest.TestCase):
+    def test_sample_merge_observe_admission_pause_then_allow(self):
+        # Real-shaped sampled values; explicit thresholds construct the
+        # degradation (crit below the sampled mem) and the recovery
+        # (thresholds raised above it). Values are never altered.
+        sampled = sampler.sample_host(now=NOW, platform="linux",
+                                      io=linux_io())
+        self.assertEqual(sampled["mem_pct"], 75.0)
+        existing = {"observations": [
+            {"kind": "lane", "id": "lane-1", "ts": NOW, "status": "running"}]}
+        merged = sampler.merge_observations(existing, [sampled])
+
+        degraded = observe.evaluate(
+            merged["observations"], now=NOW,
+            thresholds={"resource_warn_pct": 70, "resource_crit_pct": 75})
+        states = {s["kind"] + ":" + s["id"]: s["state"]
+                  for s in degraded["subjects"]}
+        self.assertEqual(states["resource:local-host"], "down")
+        self.assertEqual(states["lane:lane-1"], "ok")  # other subject kept
+
+        policy = {"good_threshold": 2, "cooldown_seconds": 0}
+        decision, state = admission.decide(
+            degraded, "resource:local-host", policy=policy, now=NOW)
+        self.assertEqual(decision["decision"], "pause_new")
+
+        recovered = observe.evaluate(
+            merged["observations"], now=NOW + 60,
+            thresholds={"resource_warn_pct": 85, "resource_crit_pct": 95})
+        decision, state = admission.decide(
+            recovered, "resource:local-host", state=state,
+            policy=policy, now=NOW + 60)
+        self.assertEqual(decision["decision"], "pause_new")  # 1/2 good
+        recovered2 = observe.evaluate(
+            merged["observations"], now=NOW + 120,
+            thresholds={"resource_warn_pct": 85, "resource_crit_pct": 95})
+        decision, state = admission.decide(
+            recovered2, "resource:local-host", state=state,
+            policy=policy, now=NOW + 120)
+        self.assertEqual(decision["decision"], "allow")
+
+
+class CollectCliTests(unittest.TestCase):
+    def test_cli_collect_merge_into_and_observe_thresholds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_file = os.path.join(tmp, "obs.json")
+            with open(obs_file, "w", encoding="utf-8") as handle:
+                json.dump({"observations": [
+                    {"kind": "lane", "id": "lane-1", "ts": NOW,
+                     "status": "running"}]}, handle)
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "bin" / "guardian_host_sample.py"),
+                 "collect", "--id", "ci-host", "--cpu-window", "0.01",
+                 "--interval", "0.01", "--max-samples", "2",
+                 "--merge-into", obs_file],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["samples"], 2)
+            with open(obs_file, encoding="utf-8") as handle:
+                merged = json.load(handle)["observations"]
+            keys = {(o["kind"], o["id"]) for o in merged}
+            self.assertEqual(keys, {("lane", "lane-1"),
+                                    ("resource", "ci-host")})
+            snap = os.path.join(tmp, "snap.json")
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "bin" / "guardian_observe.py"),
+                 "observe", "--input", obs_file, "--snapshot", snap,
+                 "--warn-pct", "1", "--crit-pct", "2"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(snap, encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+            self.assertEqual(snapshot["thresholds"]["resource_warn_pct"], 1)
+            self.assertEqual(snapshot["thresholds"]["resource_crit_pct"], 2)
 
 
 if __name__ == "__main__":

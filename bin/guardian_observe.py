@@ -309,6 +309,12 @@ def main(argv=None):
     observe.add_argument("--now", type=float, help="epoch seconds override")
     observe.add_argument("--stale-after", type=float,
                          help="freshness window in seconds")
+    observe.add_argument("--warn-pct", type=float,
+                         help="resource warning threshold pct "
+                              "(default 85)")
+    observe.add_argument("--crit-pct", type=float,
+                         help="resource critical threshold pct "
+                              "(default 95)")
     drain = sub.add_parser("drain", help="set or clear a manual drain (explicit only)")
     drain.add_argument("--drains", required=True)
     drain.add_argument("--subject", required=True, help="kind:id, e.g. lane:lane-1")
@@ -325,6 +331,10 @@ def main(argv=None):
         thresholds = {}
         if args.stale_after:
             thresholds["stale_after_seconds"] = args.stale_after
+        if args.warn_pct:
+            thresholds["resource_warn_pct"] = args.warn_pct
+        if args.crit_pct:
+            thresholds["resource_crit_pct"] = args.crit_pct
         snapshot = observe_and_persist(
             observations, args.snapshot, drain_path=args.drains,
             now=args.now, thresholds=thresholds)
