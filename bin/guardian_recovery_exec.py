@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Guardian stage 7 slice 2: bounded recovery executor (M48, #348).
+
+Executes only actions present in a slice-1 plan file
+(``guardian-recovery-plan/1``), after re-validating every action
+against the explicit policy bounds. Command hooks come only from the
+explicit policy config; they run as an argv array (never a shell),
+with ``{subject}`` / ``{work_item}`` placeholders substituted inside a
+single argv element. Each attempt (executed, failed, timed out or
+rejected) is appended to a recovery ledger JSONL; failures are
+recorded and never retried beyond the plan budget. ``--dry-run``
+validates and reports what would run, executes nothing and writes no
+ledger. Without a policy (or without a hook for an action) nothing
+executes: opt-in, default behaviour unchanged.
+
+Hard guardrails:
+
+- Unknown / ``kill``-class actions, actions outside
+  ``allowed_actions``, tampered fingerprints, actions beyond
+  ``max_actions`` / ``per_subject_cap``, and same-fingerprint repeats
+  inside ``cooldown_s`` (per the existing recovery ledger) are
+  rejected and recorded, never executed.
+- Fingerprints are recomputed from subject + action + episode start
+  (or work-item id) exactly as the planner minted them; an action
+  whose fingerprint cannot be recomputed is rejected.
+- Hooks are argv arrays from policy only; placeholder values are
+  substituted as data inside one argv element, so shell metacharacters
+  in a subject or work-item id can never inject a command.
+- Per-action timeout; a timeout is a recorded failure, not a retry.
+
+Stdlib only, no network, no LLM. No existing subcommand signature,
+CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
+changes; this is a new standalone entry, like the planner.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guardian_recovery as planner  # noqa: E402
+
+SCHEMA = "guardian-recovery-exec/1"
+LEDGER_SCHEMA = "guardian-recovery-ledger/1"
+MAX_PLAN_ACTIONS = 1000
+MAX_TIMEOUT_S = 3600
+DEFAULT_TIMEOUT_S = 60
+TAIL_CHARS = 500
+_PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
+_ALLOWED_PLACEHOLDERS = ("subject", "work_item")
+
+
+def _validate_hooks(policy):
+    hooks = policy.get("hooks")
+    if hooks is None:
+        return {}
+    if not isinstance(hooks, dict):
+        raise ValueError("policy hooks must be a JSON object")
+    validated = {}
+    for action, hook in hooks.items():
+        if action not in planner.ACTIONS:
+            raise ValueError(
+                "policy hook action %r is not one of %s"
+                % (action, list(planner.ACTIONS)))
+        if not isinstance(hook, dict):
+            raise ValueError("policy hook %s must be a JSON object" % action)
+        argv = hook.get("argv")
+        if not isinstance(argv, list) or not argv or \
+                any(not isinstance(part, str) or not part for part in argv):
+            raise ValueError(
+                "policy hook %s argv must be a non-empty list of "
+                "non-empty strings" % action)
+        for part in argv:
+            for name in _PLACEHOLDER.findall(part):
+                if name not in _ALLOWED_PLACEHOLDERS:
+                    raise ValueError(
+                        "policy hook %s placeholder {%s} not allowed; "
+                        "only {subject} and {work_item}" % (action, name))
+        timeout = hook.get("timeout_s", DEFAULT_TIMEOUT_S)
+        if isinstance(timeout, bool) or \
+                not isinstance(timeout, (int, float)) or \
+                timeout <= 0 or timeout > MAX_TIMEOUT_S:
+            raise ValueError(
+                "policy hook %s timeout_s must be a number in (0, %d]"
+                % (action, MAX_TIMEOUT_S))
+        validated[action] = {"argv": list(argv),
+                             "timeout_s": float(timeout)}
+    return validated
+
+
+def _expected_fingerprint(action_entry):
+    evidence = action_entry.get("evidence")
+    if not isinstance(evidence, dict):
+        return None
+    if evidence.get("work_item"):
+        seed = "work:%s" % evidence["work_item"]
+    elif evidence.get("episode_started_at") is not None:
+        seed = evidence["episode_started_at"]
+    else:
+        return None
+    return planner._fingerprint(
+        action_entry.get("subject"), action_entry.get("action"), seed)
+
+
+def _ledger_prior(ledger_path):
+    """Fingerprint -> latest executed_at from an existing ledger."""
+    latest = {}
+    if not ledger_path or not os.path.exists(ledger_path):
+        return latest
+    with open(ledger_path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            fingerprint = entry.get("fingerprint")
+            ts = entry.get("executed_at")
+            if fingerprint and isinstance(ts, (int, float)) \
+                    and not isinstance(ts, bool):
+                if fingerprint not in latest or ts > latest[fingerprint]:
+                    latest[fingerprint] = float(ts)
+    return latest
+
+
+def _substitute(argv, subject, work_item):
+    return [part.replace("{subject}", subject)
+                .replace("{work_item}", work_item or "")
+            for part in argv]
+
+
+def _tail(text):
+    if not text:
+        return ""
+    return text[-TAIL_CHARS:]
+
+
+def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
+                 now=None):
+    """Execute a bounded recovery plan. Returns a result dict.
+
+    ``policy=None`` executes nothing. Malformed plan/policy raises
+    ``ValueError`` (fail loud). Execution requires ``ledger_path``
+    unless ``dry_run``; dry-run writes nothing.
+    """
+    if now is None:
+        now = time.time()
+    if not isinstance(plan, dict) or plan.get("schema") != planner.SCHEMA:
+        raise ValueError("plan schema must be %r" % planner.SCHEMA)
+    actions = plan.get("actions")
+    if not isinstance(actions, list):
+        raise ValueError("plan actions must be a list")
+    if len(actions) > MAX_PLAN_ACTIONS:
+        raise ValueError("plan actions exceed cap %d" % MAX_PLAN_ACTIONS)
+
+    if policy is None:
+        return {"schema": SCHEMA, "generated_at": now, "dry_run": dry_run,
+                "policy": None, "results": [],
+                "counts": {"planned": len(actions), "executed": 0,
+                           "failed": 0, "rejected": 0},
+                "note": "no policy configured; executor runs nothing "
+                        "by default"}
+    bounds = planner.merge_policy(policy)
+    hooks = _validate_hooks(policy)
+    if not dry_run and not ledger_path:
+        raise ValueError(
+            "execution requires a recovery ledger path (--ledger); "
+            "use --dry-run to validate without executing")
+    prior = _ledger_prior(ledger_path)
+
+    results = []
+    per_subject = {}
+    attempts = 0
+    for entry in actions:
+        if not isinstance(entry, dict):
+            raise ValueError("plan action malformed: %r" % (entry,))
+        subject = entry.get("subject")
+        action = entry.get("action")
+        fingerprint = entry.get("fingerprint")
+        evidence = entry.get("evidence") \
+            if isinstance(entry.get("evidence"), dict) else {}
+        work_item = evidence.get("work_item")
+        record = {"schema": LEDGER_SCHEMA, "action": action,
+                  "fingerprint": fingerprint, "subject": subject,
+                  "work_item": work_item, "executed_at": now,
+                  "duration_s": 0.0, "exit_code": None}
+
+        def reject(reason):
+            record["result"] = "rejected"
+            record["reason"] = reason
+            results.append(record)
+
+        if action not in planner.ACTIONS:
+            reject("unknown or kill-class action %r; never executed"
+                   % (action,))
+            continue
+        if action not in bounds["allowed_actions"]:
+            reject("action %s not in policy allowed_actions %s"
+                   % (action, bounds["allowed_actions"]))
+            continue
+        if not subject or not isinstance(subject, str):
+            reject("action subject missing or malformed")
+            continue
+        expected = _expected_fingerprint(entry)
+        if expected is None:
+            reject("fingerprint cannot be re-validated: evidence has "
+                   "no episode_started_at or work_item")
+            continue
+        if fingerprint != expected:
+            reject("fingerprint mismatch: plan carries %r, recomputed "
+                   "%r; tampered or stale plan" % (fingerprint, expected))
+            continue
+        last = prior.get(fingerprint)
+        if last is not None and now - last < bounds["cooldown_s"]:
+            reject("same fingerprint executed %.0fs ago, inside "
+                   "cooldown %.0fs" % (now - last, bounds["cooldown_s"]))
+            continue
+        if per_subject.get(subject, 0) >= bounds["per_subject_cap"]:
+            reject("per_subject_cap %d reached"
+                   % bounds["per_subject_cap"])
+            continue
+        if attempts >= bounds["max_actions"]:
+            reject("max_actions budget %d exhausted"
+                   % bounds["max_actions"])
+            continue
+        hook = hooks.get(action)
+        if hook is None:
+            reject("no command hook configured for %s; nothing runs "
+                   "by default" % action)
+            continue
+
+        argv = _substitute(hook["argv"], subject, work_item)
+        record["argv"] = argv
+        if dry_run:
+            record["result"] = "would_execute"
+            record["reason"] = "dry-run: validated, not executed"
+            results.append(record)
+            attempts += 1
+            per_subject[subject] = per_subject.get(subject, 0) + 1
+            continue
+
+        attempts += 1
+        per_subject[subject] = per_subject.get(subject, 0) + 1
+        started = time.monotonic()
+        record["executed_at"] = time.time()
+        try:
+            proc = subprocess.run(
+                argv, shell=False, timeout=hook["timeout_s"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            record["exit_code"] = proc.returncode
+            record["stdout_tail"] = _tail(proc.stdout)
+            record["stderr_tail"] = _tail(proc.stderr)
+            if proc.returncode == 0:
+                record["result"] = "executed"
+                record["reason"] = "hook exited 0"
+            else:
+                record["result"] = "failed"
+                record["reason"] = "hook exited %d; recorded, not " \
+                                   "retried" % proc.returncode
+        except subprocess.TimeoutExpired as error:
+            record["result"] = "timeout"
+            record["reason"] = "hook exceeded timeout_s %.3g; " \
+                               "recorded, not retried" % hook["timeout_s"]
+            record["stdout_tail"] = _tail(
+                error.stdout.decode("utf-8", "replace")
+                if isinstance(error.stdout, bytes) else error.stdout)
+            record["stderr_tail"] = _tail(
+                error.stderr.decode("utf-8", "replace")
+                if isinstance(error.stderr, bytes) else error.stderr)
+        except OSError as error:
+            record["result"] = "failed"
+            record["reason"] = "hook could not start: %s; recorded, " \
+                               "not retried" % error
+        record["duration_s"] = round(time.monotonic() - started, 6)
+        results.append(record)
+
+    if not dry_run and results:
+        parent = os.path.dirname(os.path.abspath(ledger_path))
+        os.makedirs(parent, exist_ok=True)
+        with open(ledger_path, "a", encoding="utf-8") as handle:
+            for record in results:
+                handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+    counts = {"planned": len(actions),
+              "executed": sum(1 for r in results
+                              if r["result"] == "executed"),
+              "failed": sum(1 for r in results
+                            if r["result"] in ("failed", "timeout")),
+              "rejected": sum(1 for r in results
+                              if r["result"] == "rejected"),
+              "would_execute": sum(1 for r in results
+                                   if r["result"] == "would_execute")}
+    return {"schema": SCHEMA, "generated_at": now, "dry_run": dry_run,
+            "policy": bounds, "ledger": None if dry_run else ledger_path,
+            "results": results, "counts": counts}
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Guardian stage 7 recovery executor: executes "
+                    "only plan-file actions within policy bounds")
+    parser.add_argument("--plan", required=True,
+                        help="guardian-recovery-plan/1 JSON path")
+    parser.add_argument("--policy",
+                        help="explicit recovery policy JSON with hooks "
+                             "(optional; without it nothing executes)")
+    parser.add_argument("--ledger",
+                        help="recovery ledger JSONL to append results to "
+                             "(required unless --dry-run)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="validate and report only; execute nothing, "
+                             "write no ledger")
+    parser.add_argument("--now", type=float,
+                        help="epoch seconds override (testing)")
+    args = parser.parse_args(argv)
+
+    try:
+        plan = _load_json(args.plan)
+        policy = _load_json(args.policy) if args.policy else None
+        outcome = execute_plan(plan, policy=policy,
+                               ledger_path=args.ledger,
+                               dry_run=args.dry_run, now=args.now)
+    except (OSError, ValueError) as error:
+        print(json.dumps({"schema": SCHEMA, "error": str(error)},
+                         sort_keys=True))
+        return 2
+    print(json.dumps(outcome, indent=2, sort_keys=True))
+    if outcome["counts"]["failed"] or outcome["counts"]["rejected"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
