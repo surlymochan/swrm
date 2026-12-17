@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Guardian stage 8 slice 1: real host resource sampler (M49, #351/#352).
+"""Guardian stage 8: real host resource sampler + collector (M49, #351).
+
+Slice 1 (#352) added the single-shot sampler; slice 2 (#354) adds the
+bounded periodic collector and observation-file merging so sampled
+resource observations join the existing observe/admission chain
+without replacing other subjects.
 
 Produces one ``kind=resource`` observation compatible with
 ``guardian_observe`` by sampling the local host with the standard
@@ -37,6 +42,16 @@ MAX_CPU_WINDOW_S = 5.0
 DEFAULT_CPU_WINDOW_S = 0.25
 HELPER_TIMEOUT_S = 2.0
 MAX_ID_LEN = 128
+# Bounded periodic collection (slice 2): every knob is clamped, the
+# loop is explicit and finite, and nothing here daemonizes. The total
+# span cap bounds (samples - 1) * interval even when both individual
+# knobs sit at their maxima.
+DEFAULT_INTERVAL_S = 60.0
+MAX_INTERVAL_S = 3600.0
+DEFAULT_MAX_SAMPLES = 1
+MAX_SAMPLES = 1000
+MAX_COLLECT_SPAN_S = 86400.0
+MAX_MERGED_OBSERVATIONS = 1000
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +358,143 @@ def sample_host(subject_id="local-host", disk_path=None,
     return observation
 
 
+# ---------------------------------------------------------------------------
+# Bounded periodic collection + observation merging (slice 2, #354)
+# ---------------------------------------------------------------------------
+
+def clamp_interval(value):
+    try:
+        interval = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_INTERVAL_S
+    if interval != interval:  # NaN
+        return DEFAULT_INTERVAL_S
+    return min(max(interval, 0.0), MAX_INTERVAL_S)
+
+
+def clamp_max_samples(value):
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_SAMPLES
+    return min(max(count, 1), MAX_SAMPLES)
+
+
+def effective_sample_count(interval, max_samples):
+    """Sample count after interval/count/span clamps (always >= 1)."""
+    interval = clamp_interval(interval)
+    count = clamp_max_samples(max_samples)
+    if interval > 0:
+        span_cap = int(MAX_COLLECT_SPAN_S // interval) + 1
+        count = min(count, span_cap)
+    return count
+
+
+def collect_samples(sample_fn, interval=DEFAULT_INTERVAL_S,
+                    max_samples=DEFAULT_MAX_SAMPLES, sleep=None,
+                    on_sample=None):
+    """Run ``sample_fn`` a bounded number of times; return observations.
+
+    Explicit finite loop: no daemon, no background thread. Sleeps
+    ``interval`` (clamped) between samples only, never after the last.
+    ``on_sample(observation, index)`` fires after each sample so a
+    caller can merge/persist incrementally.
+    """
+    interval = clamp_interval(interval)
+    count = effective_sample_count(interval, max_samples)
+    sleep = sleep or time.sleep
+    observations = []
+    for index in range(count):
+        if index:
+            sleep(interval)
+        observation = sample_fn()
+        observations.append(observation)
+        if on_sample is not None:
+            on_sample(observation, index)
+    return observations
+
+
+def _observation_key(obs):
+    if not isinstance(obs, dict):
+        return None
+    kind, subject_id = obs.get("kind"), obs.get("id")
+    if not kind or not subject_id:
+        return None
+    return "%s:%s" % (kind, subject_id)
+
+
+def _observation_ts(obs):
+    ts = obs.get("ts", obs.get("observed_at")) if isinstance(obs, dict) \
+        else None
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        return float(ts)
+    return None
+
+
+def merge_observations(existing, new_observations):
+    """Merge new observations into an existing payload; return payload.
+
+    ``existing`` may be a list or ``{"observations": [...]}``. Other
+    subjects are preserved verbatim (including entries without a
+    kind/id key); per ``kind:id`` subject only the freshest
+    observation is kept, matching ``guardian_observe`` semantics, so
+    repeated collection cannot grow the file without bound. A new
+    observation older than the stored one for its subject does not
+    displace it. Result is capped at MAX_MERGED_OBSERVATIONS entries
+    (freshest subjects win; keyless entries are kept first).
+    """
+    if isinstance(existing, dict):
+        current = existing.get("observations") or []
+    elif isinstance(existing, list):
+        current = existing
+    else:
+        current = []
+    keyless = []
+    by_key = {}
+    order = []
+    for obs in list(current) + list(new_observations or []):
+        key = _observation_key(obs)
+        if key is None:
+            keyless.append(obs)
+            continue
+        previous = by_key.get(key)
+        if previous is None:
+            by_key[key] = obs
+            order.append(key)
+        elif (_observation_ts(obs) or 0) >= (_observation_ts(previous) or 0):
+            by_key[key] = obs
+    merged = keyless + [by_key[key] for key in order]
+    if len(merged) > MAX_MERGED_OBSERVATIONS:
+        merged = merged[:MAX_MERGED_OBSERVATIONS]
+    return {"observations": merged}
+
+
+def load_observations_file(path):
+    """Load an observations file; missing file -> empty payload.
+
+    A malformed existing file raises instead of being silently
+    replaced: merging must never destroy other subjects' records.
+    """
+    if not os.path.exists(path):
+        return {"observations": []}
+    with open(path, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    if isinstance(payload, dict) and isinstance(
+            payload.get("observations"), list):
+        return payload
+    if isinstance(payload, list):
+        return {"observations": payload}
+    raise ValueError("observations file has unexpected shape: %s" % path)
+
+
+def merge_into_file(path, new_observations):
+    """Merge observations into the file at ``path`` atomically."""
+    payload = merge_observations(load_observations_file(path),
+                                 new_observations)
+    _atomic_write_json(path, payload)
+    return payload
+
+
 def _atomic_write_json(path, payload):
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -378,7 +530,68 @@ def main(argv=None):
     sample.add_argument("--out",
                         help="write {observations: [...]} JSON here "
                              "(guardian_observe --input compatible)")
+    collect = sub.add_parser(
+        "collect", help="bounded periodic collection (no daemon)")
+    collect.add_argument("--id", default="local-host",
+                         help="subject id (never the hostname)")
+    collect.add_argument("--disk-path",
+                         help="filesystem to measure (default: cwd)")
+    collect.add_argument("--cpu-window", type=float,
+                         default=DEFAULT_CPU_WINDOW_S,
+                         help="cpu delta window seconds (clamped 0..5)")
+    collect.add_argument("--interval", type=float,
+                         default=DEFAULT_INTERVAL_S,
+                         help="seconds between samples (clamped 0..3600)")
+    collect.add_argument("--max-samples", type=int,
+                         default=DEFAULT_MAX_SAMPLES,
+                         help="sample count cap (clamped 1..1000; total "
+                              "span also capped at 86400s)")
+    collect.add_argument("--merge-into",
+                         help="merge each sample into this observations "
+                              "file as it is taken (other subjects "
+                              "preserved)")
+    collect.add_argument("--out",
+                         help="write collected {observations: [...]} here")
+    merge = sub.add_parser(
+        "merge", help="merge observations from one file into another")
+    merge.add_argument("--from", dest="source", required=True,
+                       help="source observations JSON")
+    merge.add_argument("--into", dest="target", required=True,
+                       help="target observations JSON (created if absent; "
+                            "other subjects preserved)")
     args = parser.parse_args(argv)
+
+    if args.command == "merge":
+        source = load_observations_file(args.source)
+        payload = merge_into_file(args.target, source["observations"])
+        print(json.dumps({"merged_into": args.target,
+                          "observations": len(payload["observations"])},
+                         sort_keys=True))
+        return 0
+
+    if args.command == "collect":
+        interval = clamp_interval(args.interval)
+        count = effective_sample_count(interval, args.max_samples)
+
+        def take_sample():
+            return sample_host(subject_id=args.id,
+                               disk_path=args.disk_path,
+                               cpu_window=args.cpu_window)
+
+        def persist(observation, _index):
+            if args.merge_into:
+                merge_into_file(args.merge_into, [observation])
+
+        observations = collect_samples(
+            take_sample, interval=interval, max_samples=count,
+            on_sample=persist if args.merge_into else None)
+        if args.out:
+            _atomic_write_json(args.out, {"observations": observations})
+        print(json.dumps(
+            {"samples": len(observations), "interval_s": interval,
+             "max_samples": count, "merged_into": args.merge_into,
+             "observations": observations}, sort_keys=True))
+        return 0
 
     observation = sample_host(subject_id=args.id,
                               disk_path=args.disk_path,
