@@ -165,7 +165,7 @@ class RecoveryExecTests(unittest.TestCase):
         evil = "lane:x; touch %s; $(touch %s)" % (marker, marker)
         entry = reschedule(subject=evil)
         argv = [sys.executable, "-c",
-                "import sys; print(repr(sys.argv[1]))", "{subject}"]
+                "import sys; print(sys.argv[1])", "{subject}"]
         outcome = executor.execute_plan(
             plan_with([entry]), policy=policy(argv=argv),
             ledger_path=self.ledger, now=NOW)
