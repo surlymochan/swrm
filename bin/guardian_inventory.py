@@ -63,6 +63,29 @@ Slice 2 merge rules (explicit command only):
   isolated: merge refuses to write and the target is left untouched,
   rather than destroying records it cannot parse. Writes are atomic
   (temp file holding the complete merged payload, then replace).
+
+M51 (stage 10) closes the lifecycle loop merge opened: without it a
+subject removed from every registry keeps its placeholder forever,
+``unknown`` and paused, indistinguishable from a real subject nobody
+feeds, and inventory only ever grows.
+
+- ``diff`` is read-only: added / removed / kept subjects between two
+  inventories, with source attribution. Removals are marked trusted
+  only when the newer inventory is ``complete`` -- an incomplete
+  sweep must never look like a mass disappearance.
+- ``prune`` is the explicit counterpart of ``merge``: it removes
+  ONLY exact inventory placeholders (``placeholder: true``,
+  ``source: "guardian-inventory"``) whose subject is absent from a
+  fresh complete inventory, and refuses to write anything on an
+  incomplete one. Real observations are evidence: never removed,
+  kept verbatim, and reported as orphaned when their subject has
+  vanished. A drained subject is discovered through the drains
+  source, hence present, hence never pruned; drains themselves are
+  never touched. Writes are atomic and happen only when something
+  was removed, so an idempotent re-run is byte-identical.
+  ``--dry-run`` reports without writing; ``--ledger`` appends one
+  JSONL tombstone per pruned placeholder so removal stays auditable
+  (and reversible by re-running merge if the subject returns).
 """
 
 import argparse
@@ -76,6 +99,9 @@ from datetime import datetime, timezone
 
 SCHEMA = "guardian-inventory/1"
 SCHEMA_MERGE = "guardian-inventory-merge/1"
+SCHEMA_DIFF = "guardian-inventory-diff/1"
+SCHEMA_PRUNE = "guardian-inventory-prune/1"
+SCHEMA_TOMBSTONE = "guardian-inventory-tombstone/1"
 # Matches guardian_observe.MAX_OBSERVATIONS: a merged file larger
 # than this would be truncated by observe anyway, so placeholders
 # stop at the cap and the truncation is reported, never silent.
@@ -593,6 +619,200 @@ def merge_into_file(subjects, path, complete=True):
 
 
 
+# ---------------------------------------------------------------------------
+# M51 slice 1: refresh diff + stale placeholder pruning
+# ---------------------------------------------------------------------------
+
+def _subject_sources(inventory):
+    """Map subject key -> sorted source labels, valid entries only."""
+    result = {}
+    for entry in (inventory or {}).get("subjects") or []:
+        if not isinstance(entry, dict):
+            continue
+        if _valid_subject_key(entry.get("subject")) is None:
+            continue
+        sources = entry.get("sources")
+        result[entry["subject"]] = sorted(
+            label for label in sources if isinstance(label, str)) \
+            if isinstance(sources, list) else []
+    return result
+
+
+def diff_inventories(previous, current):
+    """Pure refresh diff between two inventory dicts. Read-only.
+
+    ``removals_trusted`` is true only when ``current`` is complete:
+    a subject missing from an incomplete sweep may simply be behind
+    the source that failed, so its disappearance is reported but
+    never trusted (and ``prune`` refuses to act on it).
+    """
+    prev = _subject_sources(previous)
+    curr = _subject_sources(current)
+    current_complete = bool((current or {}).get("complete"))
+    added = [{"subject": key, "sources": curr[key]}
+             for key in sorted(curr.keys() - prev.keys())]
+    removed = [{"subject": key, "sources": prev[key]}
+               for key in sorted(prev.keys() - curr.keys())]
+    kept = sorted(prev.keys() & curr.keys())
+    source_changes = [
+        {"subject": key, "previous_sources": prev[key],
+         "current_sources": curr[key]}
+        for key in kept if prev[key] != curr[key]]
+    return {
+        "schema": SCHEMA_DIFF,
+        "previous_complete": bool((previous or {}).get("complete")),
+        "current_complete": current_complete,
+        "removals_trusted": current_complete,
+        "added": added,
+        "removed": removed,
+        "kept": kept,
+        "source_changes": source_changes,
+        "counts": {"added": len(added), "removed": len(removed),
+                   "kept": len(kept),
+                   "source_changes": len(source_changes)},
+    }
+
+
+def _is_inventory_placeholder(entry):
+    """True only for the exact placeholder shape merge writes."""
+    return (isinstance(entry, dict)
+            and entry.get("placeholder") is True
+            and entry.get("source") == "guardian-inventory"
+            and entry.get("kind") in KINDS
+            and _valid_id(entry.get("id")) is not None)
+
+
+def prune_placeholders(present_subjects, existing_payload, complete=True):
+    """Drop stale inventory placeholders. Pure.
+
+    A placeholder is stale only when its subject is absent from
+    ``present_subjects`` AND the inventory behind that set is
+    ``complete``; on an incomplete inventory nothing is removed and
+    the report says why. Every non-placeholder entry is kept
+    verbatim; subjects holding real observations but absent from the
+    inventory are reported as orphaned, never deleted. Returns
+    (payload, report).
+    """
+    if isinstance(existing_payload, dict):
+        payload = dict(existing_payload)
+        current = existing_payload.get("observations")
+        current = list(current) if isinstance(current, list) else []
+    elif isinstance(existing_payload, list):
+        payload, current = {}, list(existing_payload)
+    else:
+        payload, current = {}, []
+    present, invalid = set(), 0
+    for key in present_subjects or []:
+        if _valid_subject_key(key) is None:
+            invalid += 1
+        else:
+            present.add(key)
+
+    kept_entries, pruned, orphaned = [], [], set()
+    placeholders_present = 0
+    for entry in current:
+        if _is_inventory_placeholder(entry):
+            key = "%s:%s" % (entry["kind"], _valid_id(entry["id"]))
+            if key in present:
+                placeholders_present += 1
+                kept_entries.append(entry)
+            elif complete:
+                pruned.append(key)
+            else:
+                kept_entries.append(entry)
+            continue
+        kept_entries.append(entry)
+        if isinstance(entry, dict) and entry.get("kind") in KINDS:
+            subject_id = _valid_id(entry.get("id"))
+            if subject_id is not None:
+                key = "%s:%s" % (entry["kind"], subject_id)
+                if key not in present:
+                    orphaned.add(key)
+    payload["observations"] = kept_entries
+    report = {
+        "schema": SCHEMA_PRUNE,
+        "complete": bool(complete),
+        "invalid_subjects": invalid,
+        "present_subjects": len(present),
+        "placeholders_kept": placeholders_present,
+        "placeholders_pruned": len(pruned),
+        "pruned_subjects": sorted(pruned),
+        "orphaned_real_subjects": sorted(orphaned),
+        "total_observations": len(kept_entries),
+    }
+    if not complete:
+        report["refused"] = ("inventory incomplete: absence is not "
+                             "trusted, nothing pruned")
+    return payload, report
+
+
+def _append_tombstones(path, subjects, now=None):
+    """Append one JSONL tombstone per pruned subject. Returns count."""
+    if not subjects:
+        return 0
+    if now is None:
+        now = datetime.now(timezone.utc).timestamp()
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    lines = "".join(json.dumps({
+        "schema": SCHEMA_TOMBSTONE,
+        "subject": key,
+        "reason": "absent-from-complete-inventory",
+        "pruned_at": now,
+    }, sort_keys=True) + "\n" for key in subjects)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(lines)
+    return len(subjects)
+
+
+def prune_into_file(subjects, path, complete=True, dry_run=False,
+                    ledger_path=None, now=None):
+    """Prune stale placeholders from the observations file at ``path``.
+
+    Same target-isolation rules as merge: a corrupt, oversized,
+    non-regular, or wrong-shape target is left untouched. Writes
+    atomically and only when a placeholder was actually removed, so
+    an idempotent re-run (and every dry run / refusal) leaves the
+    file byte-identical. Tombstones are appended only for removals
+    that were actually written.
+    """
+    payload, error = _load_merge_target(path)
+    if error is not None:
+        return {"schema": SCHEMA_PRUNE, "status": "error",
+                "error": error, "complete": False, "written": False,
+                "placeholders_pruned": 0}
+    if not os.path.exists(path):
+        return {"schema": SCHEMA_PRUNE, "status": "error",
+                "error": "missing", "complete": False, "written": False,
+                "placeholders_pruned": 0}
+    pruned_payload, report = prune_placeholders(subjects, payload,
+                                                complete=complete)
+    report["dry_run"] = bool(dry_run)
+    report["written"] = False
+    report["tombstones_appended"] = 0
+    if not complete:
+        report["status"] = "refused"
+        return report
+    report["status"] = "ok"
+    if report["placeholders_pruned"] and not dry_run:
+        _atomic_write_json(path, pruned_payload)
+        report["written"] = True
+        if ledger_path:
+            report["tombstones_appended"] = _append_tombstones(
+                ledger_path, report["pruned_subjects"], now=now)
+    return report
+
+
+def _load_inventory_file(path):
+    """Load and shape-check an inventory JSON. (data, error)."""
+    data, error = _read_json_file(path)
+    if error is not None:
+        return None, error
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        return None, "unexpected inventory format"
+    return data, None
+
+
 def _add_source_args(parser):
     parser.add_argument("--backends-dir", action="append", default=[],
                         help="directory of backend definition JSON files")
@@ -667,7 +887,43 @@ def main(argv=None):
     merge.add_argument("--into", required=True,
                        help="observations JSON file to merge into "
                             "(created if absent)")
+    diff = sub.add_parser(
+        "diff",
+        help="read-only refresh diff between two inventory files")
+    diff.add_argument("--prev", required=True,
+                      help="previous inventory JSON from discover")
+    diff.add_argument("--curr", required=True,
+                      help="current inventory JSON from discover")
+    prune = sub.add_parser(
+        "prune",
+        help="explicitly remove inventory placeholders whose subject "
+             "is absent from a complete inventory (real observations "
+             "are never removed; refuses on incomplete inventory)")
+    _add_source_args(prune)
+    prune.add_argument("--inventory",
+                       help="inventory JSON from a previous discover run "
+                            "(may be combined with sources)")
+    prune.add_argument("--into", required=True,
+                       help="observations JSON file to prune")
+    prune.add_argument("--dry-run", action="store_true",
+                       help="report what would be pruned, write nothing")
+    prune.add_argument("--ledger",
+                       help="append JSONL tombstones for pruned "
+                            "placeholders to this file")
     args = parser.parse_args(argv)
+
+    if args.command == "diff":
+        previous, error = _load_inventory_file(args.prev)
+        if error is None:
+            current, error = _load_inventory_file(args.curr)
+        if error is not None:
+            print(json.dumps(
+                {"schema": SCHEMA_DIFF, "status": "error",
+                 "error": error}, sort_keys=True))
+            return 2
+        print(json.dumps(diff_inventories(previous, current),
+                         indent=2, sort_keys=True))
+        return 0
 
     sources = _sources_from_args(args)
     if args.command == "discover":
@@ -685,17 +941,20 @@ def main(argv=None):
             sys.stdout.write(text)
         return 0
 
-    # merge: the only writing path, and only on this explicit command.
+    # merge / prune: the only writing paths, explicit commands only.
+    schema = SCHEMA_MERGE if args.command == "merge" else SCHEMA_PRUNE
     subjects, complete = [], True
     if args.inventory:
-        data, error = _read_json_file(args.inventory)
-        if error is not None or not isinstance(data, dict) \
-                or data.get("schema") != SCHEMA:
-            print(json.dumps(
-                {"schema": SCHEMA_MERGE, "status": "error",
-                 "error": error or "unexpected inventory format",
-                 "complete": False, "written": False,
-                 "placeholders_added": 0}, sort_keys=True))
+        data, error = _load_inventory_file(args.inventory)
+        if error is not None:
+            report = {"schema": schema, "status": "error",
+                      "error": error,
+                      "complete": False, "written": False}
+            if args.command == "merge":
+                report["placeholders_added"] = 0
+            else:
+                report["placeholders_pruned"] = 0
+            print(json.dumps(report, sort_keys=True))
             return 2
         subjects.extend(subject_keys(data))
         complete = complete and bool(data.get("complete"))
@@ -704,10 +963,17 @@ def main(argv=None):
         subjects.extend(subject_keys(inventory))
         complete = complete and inventory["complete"]
     if not args.inventory and not sources:
-        parser.error("merge needs --inventory and/or at least one source")
-    report = merge_into_file(subjects, args.into, complete=complete)
+        parser.error("%s needs --inventory and/or at least one source"
+                     % args.command)
+    if args.command == "merge":
+        report = merge_into_file(subjects, args.into, complete=complete)
+    else:
+        report = prune_into_file(subjects, args.into, complete=complete,
+                                 dry_run=args.dry_run,
+                                 ledger_path=args.ledger,
+                                 now=args.now)
     print(json.dumps(report, sort_keys=True))
-    return 2 if report["status"] == "error" else 0
+    return 2 if report["status"] in ("error", "refused") else 0
 
 if __name__ == "__main__":
     sys.exit(main())
