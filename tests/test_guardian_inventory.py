@@ -1,4 +1,4 @@
-"""Guardian stage-9 inventory discovery coverage (M50 slice 1, #357)."""
+"""Guardian stage-9 inventory coverage (M50 slice 1 #357, slice 2 #359)."""
 import importlib.util
 import json
 import os
@@ -20,6 +20,8 @@ def load(name):
 
 
 inventory = load("guardian_inventory")
+observe = load("guardian_observe")
+admission = load("guardian_admission")
 NOW = 1_730_000_000.0
 
 
@@ -204,6 +206,180 @@ class CliTests(InventoryCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(out.read_text(encoding="utf-8"))
                          ["subjects"][0]["subject"], "lane:lane-1")
+
+
+class MergeTests(InventoryCase):
+    def test_placeholder_is_unknown_for_every_kind(self):
+        placeholders = [inventory.placeholder_observation(kind, "x-1")
+                        for kind in inventory.KINDS]
+        for placeholder in placeholders:
+            self.assertNotIn("ts", placeholder)
+            self.assertTrue(placeholder["placeholder"])
+        snapshot = observe.evaluate(placeholders, now=NOW)
+        self.assertEqual(len(snapshot["subjects"]), 4)
+        self.assertEqual(snapshot["counts"], {"unknown": 4})
+        # No timestamp -> never stale, however old the snapshot is.
+        later = observe.evaluate(placeholders, now=NOW + 10_000_000)
+        self.assertEqual(later["counts"], {"unknown": 4})
+
+    def test_merge_adds_only_unobserved_and_preserves_existing(self):
+        real = {"kind": "provider", "id": "codex", "ts": NOW,
+                "quota_remaining": 5, "quota_supported": True}
+        keyless = {"note": "kept verbatim"}
+        payload, report = inventory.merge_placeholders(
+            ["provider:codex", "provider:echo", "lane:lane-1",
+             "provider:echo", "bogus:x"],
+            {"observations": [real, keyless], "other": 1})
+        self.assertEqual(payload["other"], 1)
+        self.assertEqual(payload["observations"][:2], [real, keyless])
+        self.assertEqual(report["discovered"], 3)
+        self.assertEqual(report["invalid_subjects"], 1)
+        self.assertEqual(report["existing_subjects"], 1)
+        self.assertEqual(report["already_observed"], 1)
+        self.assertEqual(report["added_subjects"],
+                         ["lane:lane-1", "provider:echo"])
+        self.assertEqual(report["total_observations"], 4)
+        self.assertFalse(report["truncated"])
+
+    def test_merge_is_idempotent_in_memory_and_on_disk(self):
+        target = self.write("obs.json", {"observations": [
+            {"kind": "lane", "id": "lane-1", "ts": NOW,
+             "status": "running"}]})
+        subjects = ["lane:lane-1", "provider:echo"]
+        first = inventory.merge_into_file(subjects, target)
+        self.assertEqual(first["placeholders_added"], 1)
+        self.assertTrue(first["written"])
+        bytes_after_first = Path(target).read_bytes()
+        second = inventory.merge_into_file(subjects, target)
+        self.assertEqual(second["placeholders_added"], 0)
+        self.assertEqual(second["already_observed"], 2)
+        self.assertFalse(second["written"])
+        self.assertEqual(Path(target).read_bytes(), bytes_after_first)
+
+    def test_merge_creates_missing_target(self):
+        target = str(self.dir / "new-obs.json")
+        report = inventory.merge_into_file(["lane:lane-1"], target)
+        self.assertTrue(report["written"])
+        payload = json.loads(Path(target).read_text(encoding="utf-8"))
+        self.assertEqual(payload["observations"],
+                         [inventory.placeholder_observation("lane", "lane-1")])
+
+    def test_corrupt_or_wrong_shape_target_refused_untouched(self):
+        for name, content in (("bad.json", "{not json"),
+                              ("shape.json", json.dumps({"nope": []})),
+                              ("scalar.json", "42")):
+            target = self.write(name, content)
+            before = Path(target).read_bytes()
+            report = inventory.merge_into_file(["lane:lane-1"], target)
+            self.assertEqual(report["status"], "error", name)
+            self.assertFalse(report["written"], name)
+            self.assertEqual(Path(target).read_bytes(), before, name)
+            self.assertNotIn(str(self.dir), json.dumps(report), name)
+
+    def test_oversized_and_non_regular_target_refused(self):
+        target = self.write("big.json", {"observations": []})
+        original = inventory.MAX_FILE_BYTES
+        inventory.MAX_FILE_BYTES = 4
+        try:
+            report = inventory.merge_into_file(["lane:lane-1"], target)
+        finally:
+            inventory.MAX_FILE_BYTES = original
+        self.assertEqual(report["status"], "error")
+        self.assertEqual(report["error"], "file exceeds size cap")
+        if hasattr(os, "mkfifo"):
+            fifo = self.dir / "fifo.json"
+            os.mkfifo(str(fifo))
+            report = inventory.merge_into_file(["lane:lane-1"], str(fifo))
+            self.assertEqual(report["status"], "error")
+            self.assertEqual(report["error"], "not a regular file")
+
+    def test_placeholder_cap_truncates_and_marks_incomplete(self):
+        existing = {"observations": [
+            {"kind": "lane", "id": "lane-%d" % i, "ts": NOW}
+            for i in range(inventory.MAX_MERGED_OBSERVATIONS - 1)]}
+        payload, report = inventory.merge_placeholders(
+            ["provider:a", "provider:b"], existing)
+        self.assertEqual(report["placeholders_added"], 1)
+        self.assertTrue(report["truncated"])
+        self.assertEqual(len(payload["observations"]),
+                         inventory.MAX_MERGED_OBSERVATIONS)
+
+    def test_incomplete_discovery_carried_into_report(self):
+        target = str(self.dir / "obs.json")
+        report = inventory.merge_into_file(
+            ["lane:lane-1"], target, complete=False)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["placeholders_added"], 1)
+
+
+class MergeEndToEndTests(InventoryCase):
+    def run_cli(self, *argv):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "guardian_inventory.py")]
+            + list(argv), capture_output=True, text=True, timeout=60)
+
+    def test_discover_merge_observe_admission_chain(self):
+        lanes = self.write("lanes.json", {"lanes": [{"name": "lane-1"}]})
+        target = self.write("obs.json", {"observations": [
+            {"kind": "provider", "id": "codex", "ts": NOW,
+             "quota_remaining": 5, "quota_supported": True}]})
+        # Discover alone writes nothing.
+        proc = self.run_cli("discover", "--lanes", lanes,
+                            "--subject", "provider:codex")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(json.loads(
+            Path(target).read_text(encoding="utf-8"))["observations"]), 1)
+        # Explicit merge adds the lane placeholder only.
+        proc = self.run_cli("merge", "--lanes", lanes,
+                            "--subject", "provider:codex",
+                            "--into", target)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["discovered"], 2)
+        self.assertEqual(report["already_observed"], 1)
+        self.assertEqual(report["added_subjects"], ["lane:lane-1"])
+        self.assertNotIn(str(self.dir), proc.stdout)
+        # Re-run is idempotent through the CLI too.
+        proc = self.run_cli("merge", "--lanes", lanes,
+                            "--subject", "provider:codex",
+                            "--into", target)
+        self.assertEqual(json.loads(proc.stdout)["placeholders_added"], 0)
+        # Observe: placeholder explicit unknown, real observation kept.
+        observations = json.loads(
+            Path(target).read_text(encoding="utf-8"))["observations"]
+        snapshot = observe.evaluate(observations, now=NOW)
+        states = {"%s:%s" % (s["kind"], s["id"]): s["state"]
+                  for s in snapshot["subjects"]}
+        self.assertEqual(states, {"lane:lane-1": "unknown",
+                                  "provider:codex": "ok"})
+        # Admission: unknown pauses under existing semantics
+        # (bad_threshold consecutive snapshots, default policy).
+        state = None
+        for offset in (0, 60):
+            snap = observe.evaluate(observations, now=NOW + offset)
+            decision, state = admission.decide(
+                snap, "lane:lane-1", state=state, now=NOW + offset)
+        self.assertEqual(decision["decision"], "pause_new")
+        self.assertEqual(decision["snapshot_state"], "unknown")
+
+    def test_merge_from_inventory_file_and_corrupt_target_exit(self):
+        lanes = self.write("lanes.json", {"lanes": [{"name": "lane-1"}]})
+        inv = self.dir / "inventory.json"
+        proc = self.run_cli("discover", "--lanes", lanes,
+                            "--out", str(inv))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        target = str(self.dir / "obs.json")
+        proc = self.run_cli("merge", "--inventory", str(inv),
+                            "--into", target)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["added_subjects"],
+                         ["lane:lane-1"])
+        bad = self.write("bad.json", "{broken")
+        proc = self.run_cli("merge", "--inventory", str(inv),
+                            "--into", bad)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(Path(bad).read_text(encoding="utf-8"), "{broken")
 
 
 if __name__ == "__main__":

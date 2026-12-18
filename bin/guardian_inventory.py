@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Guardian stage 9: multi-namespace inventory discovery (M50, #356).
 
-Slice 1 (#357) is the read-only discoverer. ``guardian_observe``
+Slice 1 (#357) is the read-only discoverer; slice 2 (#359) adds the
+explicit ``merge`` command that writes unknown placeholder
+observations for discovered-but-unobserved subjects into an
+observations file. ``guardian_observe``
 aggregates observations per ``kind:id`` subject and
 ``guardian_admission`` pauses subjects missing from the snapshot as
 ``unknown`` -- but until now nothing enumerated which subjects exist:
@@ -39,8 +42,27 @@ Honesty rules (UNKNOWN is a first-class state):
 - Bounded: source count, per-source entries, total subjects, and
   per-file bytes are all clamped; only regular files are read (a FIFO
   or device cannot block discovery); an overall deadline bounds the
-  sweep. This module writes no state -- merging the inventory into an
-  observations file is slice 2 and stays an explicit command.
+  sweep. Discovery writes no state.
+
+Slice 2 merge rules (explicit command only):
+
+- ``merge`` is the only path that writes, and it writes only the
+  observations file named by ``--into``. For each discovered subject
+  with no existing observation it appends one placeholder
+  ``{"kind", "id", "placeholder": true, "source":
+  "guardian-inventory"}`` -- deliberately no timestamp and no metric,
+  quota, reachability, or status field, so ``guardian_observe``
+  reports it ``unknown`` (missing timestamp) forever rather than
+  ``stale``, and a later real observation (which carries a
+  timestamp) displaces it under the existing freshest-wins merge.
+- Existing observations are never overwritten or rewritten: a
+  discovered subject that already has any observation is skipped and
+  counted, and every existing entry is preserved verbatim. Re-running
+  merge adds nothing and leaves the file byte-identical.
+- A corrupt, oversized, non-regular, or wrong-shape target file is
+  isolated: merge refuses to write and the target is left untouched,
+  rather than destroying records it cannot parse. Writes are atomic
+  (temp file holding the complete merged payload, then replace).
 """
 
 import argparse
@@ -48,10 +70,16 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
 SCHEMA = "guardian-inventory/1"
+SCHEMA_MERGE = "guardian-inventory-merge/1"
+# Matches guardian_observe.MAX_OBSERVATIONS: a merged file larger
+# than this would be truncated by observe anyway, so placeholders
+# stop at the cap and the truncation is reported, never silent.
+MAX_MERGED_OBSERVATIONS = 1000
 KINDS = ("resource", "reachability", "lane", "provider")
 MAX_SOURCES = 32
 MAX_ENTRIES_PER_SOURCE = 1000
@@ -419,39 +447,178 @@ def subject_keys(inventory):
                   and _valid_subject_key(entry.get("subject")))
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="guardian_inventory",
-        description="Read-only multi-namespace guardian inventory "
-                    "discovery (M50).")
-    sub = parser.add_subparsers(dest="command", required=True)
-    disc = sub.add_parser("discover", help="enumerate subjects from sources")
-    disc.add_argument("--backends-dir", action="append", default=[],
-                      help="directory of backend definition JSON files")
-    disc.add_argument("--custom-backends", action="append", default=[],
-                      help='JSON file: {"backends": [{"id": ...}]}')
-    disc.add_argument("--lanes", action="append", default=[],
-                      help='lanes JSON file: {"lanes": [{"name": ...}]}')
-    disc.add_argument("--fleet", action="append", default=[],
-                      help='fleet JSON file: {"hosts": [{"name": ...}]}')
-    disc.add_argument("--state", action="append", default=[],
-                      help="probe state JSON file (top-level provider keys)")
-    disc.add_argument("--observations", action="append", default=[],
-                      help="existing observations JSON file")
-    disc.add_argument("--drains", action="append", default=[],
-                      help='manual-drain state file: {"drains": ["kind:id"]}')
-    disc.add_argument("--subject", action="append", default=[],
-                      help="declared subject kind:id (repeatable)")
-    disc.add_argument("--max-subjects", type=int,
-                      help="subject cap (clamped to %d)" % MAX_SUBJECTS)
-    disc.add_argument("--deadline", type=float,
-                      help="overall deadline seconds (clamped to %.0f)"
-                           % MAX_DEADLINE_S)
-    disc.add_argument("--now", type=float, help="epoch seconds override")
-    disc.add_argument("--out", help="write inventory JSON here "
-                                     "(default: stdout; no state is written)")
-    args = parser.parse_args(argv)
+# ---------------------------------------------------------------------------
+# Slice 2: explicit merge into an observations file
+# ---------------------------------------------------------------------------
 
+def placeholder_observation(kind, subject_id):
+    """Unknown placeholder for a discovered-but-unobserved subject.
+
+    No timestamp and no health-bearing field: observe reports
+    ``unknown`` (missing timestamp) and admission pauses under the
+    existing unknown semantics. Nothing here implies capacity.
+    """
+    return {"kind": kind, "id": subject_id, "placeholder": True,
+            "source": "guardian-inventory"}
+
+
+def _existing_subject_keys(observations):
+    keys = set()
+    for entry in observations:
+        if not isinstance(entry, dict) or entry.get("kind") not in KINDS:
+            continue
+        subject_id = _valid_id(entry.get("id"))
+        if subject_id is not None:
+            keys.add("%s:%s" % (entry["kind"], subject_id))
+    return keys
+
+
+def merge_placeholders(subjects, existing_payload):
+    """Append unknown placeholders for unobserved subjects. Pure.
+
+    ``subjects`` is an iterable of ``kind:id`` keys;
+    ``existing_payload`` is a list or ``{"observations": [...]}``
+    (other top-level keys are preserved). Existing entries are kept
+    verbatim and never overwritten; a subject with any existing
+    observation is skipped and counted. Returns (payload, report).
+    """
+    if isinstance(existing_payload, dict):
+        payload = dict(existing_payload)
+        current = existing_payload.get("observations")
+        current = list(current) if isinstance(current, list) else []
+    elif isinstance(existing_payload, list):
+        payload, current = {}, list(existing_payload)
+    else:
+        payload, current = {}, []
+    existing_keys = _existing_subject_keys(current)
+
+    discovered, invalid = [], 0
+    seen = set()
+    for key in subjects or []:
+        if _valid_subject_key(key) is None:
+            invalid += 1
+        elif key not in seen:
+            seen.add(key)
+            discovered.append(key)
+    discovered.sort()
+
+    added, already, truncated = [], 0, False
+    merged = list(current)
+    for key in discovered:
+        if key in existing_keys:
+            already += 1
+            continue
+        if len(merged) >= MAX_MERGED_OBSERVATIONS:
+            truncated = True
+            continue
+        kind, subject_id = _valid_subject_key(key)
+        merged.append(placeholder_observation(kind, subject_id))
+        added.append(key)
+    payload["observations"] = merged
+    report = {
+        "schema": SCHEMA_MERGE,
+        "discovered": len(discovered),
+        "invalid_subjects": invalid,
+        "existing_subjects": len(existing_keys),
+        "already_observed": already,
+        "placeholders_added": len(added),
+        "added_subjects": added,
+        "total_observations": len(merged),
+        "truncated": truncated,
+    }
+    return payload, report
+
+
+def _load_merge_target(path):
+    """Load the observations file to merge into.
+
+    Returns (payload, error_reason). A missing file is an empty
+    payload; a corrupt, oversized, non-regular, or wrong-shape file
+    is an error -- merge must never destroy records it cannot parse.
+    """
+    data, error = _read_json_file(path)
+    if error == "missing":
+        return {"observations": []}, None
+    if error is not None:
+        return None, error
+    if isinstance(data, list):
+        return {"observations": data}, None
+    if isinstance(data, dict) and isinstance(data.get("observations"), list):
+        return data, None
+    return None, "unexpected observations format"
+
+
+def _atomic_write_json(path, payload):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".guardian-",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def merge_into_file(subjects, path, complete=True):
+    """Merge placeholders into the observations file at ``path``.
+
+    Writes atomically, and only when something was added or the file
+    does not exist yet, so an idempotent re-run leaves the file
+    byte-identical. Returns the merge report; on an unreadable target
+    the report carries ``status: "error"`` and nothing is written.
+    ``complete`` is the discovery completeness, carried through so an
+    incomplete inventory is never reported as a full merge.
+    """
+    payload, error = _load_merge_target(path)
+    if error is not None:
+        return {"schema": SCHEMA_MERGE, "status": "error",
+                "error": error, "complete": False, "written": False,
+                "placeholders_added": 0}
+    merged, report = merge_placeholders(subjects, payload)
+    report["complete"] = bool(complete) and not report["truncated"]
+    report["status"] = "ok" if report["complete"] else "incomplete"
+    if report["placeholders_added"] or not os.path.exists(path):
+        _atomic_write_json(path, merged)
+        report["written"] = True
+    else:
+        report["written"] = False
+    return report
+
+
+
+def _add_source_args(parser):
+    parser.add_argument("--backends-dir", action="append", default=[],
+                        help="directory of backend definition JSON files")
+    parser.add_argument("--custom-backends", action="append", default=[],
+                        help='JSON file: {"backends": [{"id": ...}]}')
+    parser.add_argument("--lanes", action="append", default=[],
+                        help='lanes JSON file: {"lanes": [{"name": ...}]}')
+    parser.add_argument("--fleet", action="append", default=[],
+                        help='fleet JSON file: {"hosts": [{"name": ...}]}')
+    parser.add_argument("--state", action="append", default=[],
+                        help="probe state JSON file (top-level provider keys)")
+    parser.add_argument("--observations", action="append", default=[],
+                        help="existing observations JSON file (source)")
+    parser.add_argument("--drains", action="append", default=[],
+                        help='manual-drain state file: {"drains": ["kind:id"]}')
+    parser.add_argument("--subject", action="append", default=[],
+                        help="declared subject kind:id (repeatable)")
+    parser.add_argument("--max-subjects", type=int,
+                        help="subject cap (clamped to %d)" % MAX_SUBJECTS)
+    parser.add_argument("--deadline", type=float,
+                        help="overall deadline seconds (clamped to %.0f)"
+                             % MAX_DEADLINE_S)
+    parser.add_argument("--now", type=float, help="epoch seconds override")
+
+
+def _sources_from_args(args):
     sources = []
     for source_type, paths in (
             ("backends-dir", args.backends_dir),
@@ -465,25 +632,82 @@ def main(argv=None):
             sources.append({"type": source_type, "path": path})
     if args.subject:
         sources.append({"type": "declared", "subjects": args.subject})
-    if not sources:
-        parser.error("discover needs at least one source")
-    inventory = discover(
+    return sources
+
+
+def _discover_from_args(args, sources):
+    return discover(
         sources,
         max_subjects=args.max_subjects if args.max_subjects else MAX_SUBJECTS,
         deadline_s=args.deadline if args.deadline is not None
         else DEFAULT_DEADLINE_S,
         now=args.now)
-    text = json.dumps(inventory, indent=2, sort_keys=True) + "\n"
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        print(json.dumps({"complete": inventory["complete"],
-                          "subjects": len(inventory["subjects"]),
-                          "counts": inventory["counts"]}, sort_keys=True))
-    else:
-        sys.stdout.write(text)
-    return 0
 
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="guardian_inventory",
+        description="Multi-namespace guardian inventory discovery and "
+                    "explicit placeholder merge (M50).")
+    sub = parser.add_subparsers(dest="command", required=True)
+    disc = sub.add_parser("discover",
+                          help="enumerate subjects from sources (read-only)")
+    _add_source_args(disc)
+    disc.add_argument("--out", help="write inventory JSON here "
+                                     "(default: stdout; no state is written)")
+    merge = sub.add_parser(
+        "merge",
+        help="explicitly merge discovered subjects into an observations "
+             "file as unknown placeholders (never overwrites existing "
+             "observations)")
+    _add_source_args(merge)
+    merge.add_argument("--inventory",
+                       help="inventory JSON from a previous discover run "
+                            "(may be combined with sources)")
+    merge.add_argument("--into", required=True,
+                       help="observations JSON file to merge into "
+                            "(created if absent)")
+    args = parser.parse_args(argv)
+
+    sources = _sources_from_args(args)
+    if args.command == "discover":
+        if not sources:
+            parser.error("discover needs at least one source")
+        inventory = _discover_from_args(args, sources)
+        text = json.dumps(inventory, indent=2, sort_keys=True) + "\n"
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            print(json.dumps({"complete": inventory["complete"],
+                              "subjects": len(inventory["subjects"]),
+                              "counts": inventory["counts"]}, sort_keys=True))
+        else:
+            sys.stdout.write(text)
+        return 0
+
+    # merge: the only writing path, and only on this explicit command.
+    subjects, complete = [], True
+    if args.inventory:
+        data, error = _read_json_file(args.inventory)
+        if error is not None or not isinstance(data, dict) \
+                or data.get("schema") != SCHEMA:
+            print(json.dumps(
+                {"schema": SCHEMA_MERGE, "status": "error",
+                 "error": error or "unexpected inventory format",
+                 "complete": False, "written": False,
+                 "placeholders_added": 0}, sort_keys=True))
+            return 2
+        subjects.extend(subject_keys(data))
+        complete = complete and bool(data.get("complete"))
+    if sources:
+        inventory = _discover_from_args(args, sources)
+        subjects.extend(subject_keys(inventory))
+        complete = complete and inventory["complete"]
+    if not args.inventory and not sources:
+        parser.error("merge needs --inventory and/or at least one source")
+    report = merge_into_file(subjects, args.into, complete=complete)
+    print(json.dumps(report, sort_keys=True))
+    return 2 if report["status"] == "error" else 0
 
 if __name__ == "__main__":
     sys.exit(main())
