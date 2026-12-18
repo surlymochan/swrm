@@ -86,6 +86,16 @@ feeds, and inventory only ever grows.
   ``--dry-run`` reports without writing; ``--ledger`` appends one
   JSONL tombstone per pruned placeholder so removal stays auditable
   (and reversible by re-running merge if the subject returns).
+
+M51 slice 2 (#364) wires the lifecycle into one bounded periodic
+``refresh`` cycle -- discover -> diff -> merge/prune -- reusing the
+M49 collector pattern: clamped interval / cycle count / total span,
+an explicit finite loop, no daemon. Budgets are hard stops, checked
+before a cycle is applied, so nothing is ever half-applied: total
+placeholder changes (added + pruned) and overall wall-clock time
+bound the run on top of the per-cycle discovery deadline. An
+incomplete cycle still merges the subjects it found but never
+prunes; ``--dry-run`` reports every cycle and writes nothing.
 """
 
 import argparse
@@ -102,6 +112,7 @@ SCHEMA_MERGE = "guardian-inventory-merge/1"
 SCHEMA_DIFF = "guardian-inventory-diff/1"
 SCHEMA_PRUNE = "guardian-inventory-prune/1"
 SCHEMA_TOMBSTONE = "guardian-inventory-tombstone/1"
+SCHEMA_REFRESH = "guardian-inventory-refresh/1"
 # Matches guardian_observe.MAX_OBSERVATIONS: a merged file larger
 # than this would be truncated by observe anyway, so placeholders
 # stop at the cap and the truncation is reported, never silent.
@@ -115,6 +126,20 @@ MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_DIR_ENTRIES = 1000
 DEFAULT_DEADLINE_S = 10.0
 MAX_DEADLINE_S = 60.0
+# Bounded periodic refresh (M51 slice 2), mirroring the M49 collector
+# clamps: interval, cycle count, and total span are all clamped, the
+# loop is explicit and finite, and nothing here daemonizes. The
+# change budget bounds total placeholders added + pruned across the
+# run; the time budget bounds overall wall-clock elapsed.
+DEFAULT_INTERVAL_S = 60.0
+MAX_INTERVAL_S = 3600.0
+DEFAULT_MAX_CYCLES = 1
+MAX_CYCLES = 1000
+MAX_REFRESH_SPAN_S = 86400.0
+DEFAULT_MAX_CHANGES = 1000
+MAX_CHANGES = 1000
+DEFAULT_BUDGET_S = 86400.0
+MAX_BUDGET_S = 86400.0
 # Probe-state top-level keys that are metadata, not providers.
 STATE_META_KEYS = ("generated_at", "generated_at_local")
 
@@ -803,6 +828,180 @@ def prune_into_file(subjects, path, complete=True, dry_run=False,
     return report
 
 
+# ---------------------------------------------------------------------------
+# M51 slice 2: bounded periodic refresh (discover -> diff -> merge/prune)
+# ---------------------------------------------------------------------------
+
+def clamp_interval(value):
+    """Seconds between refresh cycles, clamped (M49 collector pattern)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_INTERVAL_S
+    if value != value:  # NaN
+        return DEFAULT_INTERVAL_S
+    return min(max(float(value), 0.0), MAX_INTERVAL_S)
+
+
+def clamp_max_cycles(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_MAX_CYCLES
+    if value != value:  # NaN
+        return DEFAULT_MAX_CYCLES
+    return min(max(int(value), 1), MAX_CYCLES)
+
+
+def effective_cycle_count(interval, max_cycles):
+    """Cycle count after interval/count/span clamps (always >= 1)."""
+    interval = clamp_interval(interval)
+    count = clamp_max_cycles(max_cycles)
+    if interval > 0:
+        span_cap = int(MAX_REFRESH_SPAN_S // interval) + 1
+        count = min(count, span_cap)
+    return count
+
+
+def clamp_max_changes(value):
+    """Total placeholders added + pruned allowed across one run."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_MAX_CHANGES
+    if value != value:  # NaN
+        return DEFAULT_MAX_CHANGES
+    return min(max(int(value), 0), MAX_CHANGES)
+
+
+def clamp_budget_s(value):
+    """Overall wall-clock budget for one refresh run, in seconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_BUDGET_S
+    if value != value:  # NaN
+        return DEFAULT_BUDGET_S
+    return min(max(float(value), 0.0), MAX_BUDGET_S)
+
+
+def refresh_cycles(discover_fn, into_path, interval=DEFAULT_INTERVAL_S,
+                   max_cycles=DEFAULT_MAX_CYCLES,
+                   max_changes=DEFAULT_MAX_CHANGES,
+                   budget_s=DEFAULT_BUDGET_S, dry_run=False,
+                   ledger_path=None, inventory_out=None,
+                   prev_inventory=None, sleep=None, clock=None, now=None):
+    """Run bounded discover -> diff -> merge/prune cycles.
+
+    ``discover_fn(cycle_index)`` returns one inventory dict per cycle
+    (the CLI wires it to ``discover`` over the named sources; tests
+    inject inventories). Each applied cycle merges placeholders for
+    present subjects and prunes stale ones in a single atomic
+    observations write; an incomplete cycle merges what it found but
+    never prunes. Budgets are checked before a cycle is applied --
+    change budget against the cycle's planned added + pruned, time
+    budget against elapsed wall clock before cycles after the first
+    -- so an over-budget cycle is reported and stopped, never
+    half-applied. ``dry_run`` plans every cycle against the evolving
+    in-memory payload and writes nothing (no observations, ledger,
+    or inventory-out). Returns the refresh report; output carries no
+    file paths.
+    """
+    interval = clamp_interval(interval)
+    planned_cycles = effective_cycle_count(interval, max_cycles)
+    max_changes = clamp_max_changes(max_changes)
+    budget_s = clamp_budget_s(budget_s)
+    sleep = sleep or time.sleep
+    clock = clock or time.monotonic
+    started = clock()
+
+    payload, error = _load_merge_target(into_path)
+    report = {
+        "schema": SCHEMA_REFRESH,
+        "status": "ok",
+        "dry_run": bool(dry_run),
+        "interval_s": interval,
+        "max_cycles": clamp_max_cycles(max_cycles),
+        "cycles_planned": planned_cycles,
+        "max_changes": max_changes,
+        "budget_s": budget_s,
+        "cycles": [],
+        "cycles_run": 0,
+        "changes_applied": 0,
+        "stopped_reason": None,
+    }
+    if error is not None:
+        report["status"] = "error"
+        report["error"] = error
+        report["stopped_reason"] = "target_unreadable"
+        return report
+
+    previous = prev_inventory if isinstance(prev_inventory, dict) else {
+        "schema": SCHEMA, "complete": True, "subjects": []}
+    any_incomplete = False
+    for index in range(planned_cycles):
+        if index:
+            if clock() - started >= budget_s:
+                report["stopped_reason"] = "time_budget_exhausted"
+                break
+            sleep(interval)
+            if clock() - started >= budget_s:
+                report["stopped_reason"] = "time_budget_exhausted"
+                break
+        inventory = discover_fn(index)
+        complete = bool((inventory or {}).get("complete"))
+        subjects = subject_keys(inventory)
+        diff = diff_inventories(previous, inventory)
+        merged, merge_report = merge_placeholders(subjects, payload)
+        final, prune_report = prune_placeholders(
+            subjects, merged, complete=complete)
+        planned_changes = (merge_report["placeholders_added"]
+                           + prune_report["placeholders_pruned"])
+        cycle = {
+            "cycle": index + 1,
+            "complete": complete,
+            "subjects": len(subjects),
+            "diff": {
+                "added": [entry["subject"] for entry in diff["added"]],
+                "removed": [entry["subject"]
+                            for entry in diff["removed"]],
+                "kept": diff["counts"]["kept"],
+                "removals_trusted": diff["removals_trusted"],
+            },
+            "placeholders_added": merge_report["placeholders_added"],
+            "added_subjects": merge_report["added_subjects"],
+            "placeholders_pruned": prune_report["placeholders_pruned"],
+            "pruned_subjects": prune_report["pruned_subjects"],
+            "orphaned_real_subjects":
+                prune_report["orphaned_real_subjects"],
+            "prune_status": "ok" if complete else "refused_incomplete",
+            "written": False,
+            "tombstones_appended": 0,
+            "total_observations": prune_report["total_observations"],
+        }
+        if report["changes_applied"] + planned_changes > max_changes:
+            cycle["applied"] = False
+            report["cycles"].append(cycle)
+            report["stopped_reason"] = "change_budget_exhausted"
+            break
+        cycle["applied"] = True
+        if not complete:
+            any_incomplete = True
+        if not dry_run and (planned_changes
+                            or not os.path.exists(into_path)):
+            _atomic_write_json(into_path, final)
+            cycle["written"] = True
+            if ledger_path and prune_report["pruned_subjects"]:
+                cycle["tombstones_appended"] = _append_tombstones(
+                    ledger_path, prune_report["pruned_subjects"], now=now)
+        if not dry_run and inventory_out:
+            _atomic_write_json(inventory_out, inventory)
+        payload = final
+        previous = inventory
+        report["changes_applied"] += planned_changes
+        report["cycles"].append(cycle)
+        report["cycles_run"] += 1
+
+    if report["stopped_reason"] in ("change_budget_exhausted",
+                                    "time_budget_exhausted"):
+        report["status"] = "budget_exhausted"
+    elif any_incomplete:
+        report["status"] = "incomplete"
+    return report
+
+
 def _load_inventory_file(path):
     """Load and shape-check an inventory JSON. (data, error)."""
     data, error = _read_json_file(path)
@@ -867,8 +1066,9 @@ def _discover_from_args(args, sources):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="guardian_inventory",
-        description="Multi-namespace guardian inventory discovery and "
-                    "explicit placeholder merge (M50).")
+        description="Multi-namespace guardian inventory discovery, "
+                    "explicit placeholder merge/prune, and bounded "
+                    "periodic refresh (M50/M51).")
     sub = parser.add_subparsers(dest="command", required=True)
     disc = sub.add_parser("discover",
                           help="enumerate subjects from sources (read-only)")
@@ -910,6 +1110,42 @@ def main(argv=None):
     prune.add_argument("--ledger",
                        help="append JSONL tombstones for pruned "
                             "placeholders to this file")
+    refresh = sub.add_parser(
+        "refresh",
+        help="bounded periodic refresh: discover -> diff -> "
+             "merge/prune cycles (no daemon; incomplete cycles "
+             "never prune; budgets stop before applying)")
+    _add_source_args(refresh)
+    refresh.add_argument("--into", required=True,
+                         help="observations JSON file to refresh "
+                              "(created if absent)")
+    refresh.add_argument("--prev",
+                         help="previous inventory JSON for the first "
+                              "cycle's diff (default: empty)")
+    refresh.add_argument("--inventory-out",
+                         help="write each applied cycle's inventory "
+                              "JSON here (for the next run's --prev)")
+    refresh.add_argument("--interval", type=float,
+                         default=DEFAULT_INTERVAL_S,
+                         help="seconds between cycles (clamped 0..3600)")
+    refresh.add_argument("--max-cycles", type=int,
+                         default=DEFAULT_MAX_CYCLES,
+                         help="cycle count cap (clamped 1..1000; total "
+                              "span also capped at 86400s)")
+    refresh.add_argument("--max-changes", type=int,
+                         default=DEFAULT_MAX_CHANGES,
+                         help="total placeholders added + pruned cap "
+                              "across the run (clamped 0..1000; "
+                              "over-budget cycle is not applied)")
+    refresh.add_argument("--budget-seconds", type=float,
+                         default=DEFAULT_BUDGET_S,
+                         help="overall wall-clock budget seconds "
+                              "(clamped 0..86400)")
+    refresh.add_argument("--dry-run", action="store_true",
+                         help="report every cycle, write nothing")
+    refresh.add_argument("--ledger",
+                         help="append JSONL tombstones for pruned "
+                              "placeholders to this file")
     args = parser.parse_args(argv)
 
     if args.command == "diff":
@@ -926,6 +1162,26 @@ def main(argv=None):
         return 0
 
     sources = _sources_from_args(args)
+    if args.command == "refresh":
+        if not sources:
+            parser.error("refresh needs at least one source")
+        prev_inventory = None
+        if args.prev:
+            prev_inventory, error = _load_inventory_file(args.prev)
+            if error is not None:
+                print(json.dumps(
+                    {"schema": SCHEMA_REFRESH, "status": "error",
+                     "error": error, "cycles_run": 0}, sort_keys=True))
+                return 2
+        report = refresh_cycles(
+            lambda _index: _discover_from_args(args, sources),
+            args.into, interval=args.interval,
+            max_cycles=args.max_cycles, max_changes=args.max_changes,
+            budget_s=args.budget_seconds, dry_run=args.dry_run,
+            ledger_path=args.ledger, inventory_out=args.inventory_out,
+            prev_inventory=prev_inventory, now=args.now)
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] == "ok" else 2
     if args.command == "discover":
         if not sources:
             parser.error("discover needs at least one source")
