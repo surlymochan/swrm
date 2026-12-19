@@ -235,7 +235,11 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
     if entry.get("last_snapshot_at") == generated_at \
             and isinstance(last, dict):
         if (fresh_enough and generated_at is not None
-                and last.get("snapshot_freshness") in ("fresh", "disabled")):
+                and last.get("snapshot_freshness") in ("fresh", "disabled")
+                and last.get("snapshot_state") == snap_state):
+            # Same stamp but a changed subject state (coarse clocks
+            # can stamp distinct snapshots identically) re-decides:
+            # a cached allow must never mask a new down/drained.
             return last, state
         if (not fresh_enough
                 and last.get("decision") == "pause_new"
