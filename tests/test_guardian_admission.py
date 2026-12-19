@@ -242,6 +242,19 @@ class SnapshotFreshnessTest(unittest.TestCase):
         self.assertEqual(crossed["decision"], "pause_new")
         self.assertEqual(crossed["snapshot_freshness"], "stale")
 
+    def test_same_timestamp_state_change_redecides(self):
+        # Coarse clocks can stamp two different snapshots with the
+        # same generated_at; idempotency must not replay an allow
+        # when the subject state changed (e.g. ok -> drained).
+        first, state = ga.decide(snapshot("ok", 1000.0), "lane:lane-1",
+                                 now=1000.0)
+        self.assertEqual(first["decision"], "allow")
+        second, _ = ga.decide(
+            snapshot("drained", 1000.0, drains=["lane:lane-1"]),
+            "lane:lane-1", state=state, now=1000.0)
+        self.assertEqual(second["decision"], "pause_new")
+        self.assertEqual(second["snapshot_state"], "drained")
+
     def test_repeated_expired_decide_no_transition_storm(self):
         snap = snapshot("ok", 1000.0)
         state = None

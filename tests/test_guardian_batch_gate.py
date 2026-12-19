@@ -77,13 +77,13 @@ class BatchGuardianGateUnitTests(unittest.TestCase):
         self.assertEqual(xs.batch_guardian_gate(self.spec()), (None, False))
 
     def test_ok_allows_drained_blocks(self):
-        ok = self.write("ok.json", snapshot("ok"))
+        ok = self.write("ok.json", snapshot("ok", time.time() - 10.0))
         record, blocked = xs.batch_guardian_gate(self.spec(
             guardian_snapshot=ok, guardian_subject="lane:lane-1"))
         self.assertFalse(blocked)
         self.assertEqual(record["decision"], "allow")
         drained = self.write("drained.json", snapshot(
-            "drained", drains=["lane:lane-1"]))
+            "drained", time.time() - 5.0, drains=["lane:lane-1"]))
         record, blocked = xs.batch_guardian_gate(self.spec(
             guardian_snapshot=drained, guardian_subject="lane:lane-1"))
         self.assertTrue(blocked)
