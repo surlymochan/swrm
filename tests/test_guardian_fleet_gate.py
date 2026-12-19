@@ -240,6 +240,49 @@ class FleetGuardianGateTests(unittest.TestCase):
         self.assertEqual(entries[0]["status"], "blocked")
         self.assertFalse(self.state_path.exists())
 
+    # M52 slice 2 (#370): expired snapshot + custom policy at fleet entry.
+    def write_policy(self, max_age):
+        path = self.root / ("policy-%s.json" % max_age)
+        path.write_text(json.dumps({"max_snapshot_age_seconds": max_age}))
+        return str(path)
+
+    def test_expired_ok_refuses_without_forward_and_records(self):
+        proc = self.exec_guarded(self.guardian_flags(
+            "ok", generated_at=time.time() - 3600.0))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(self.start_events(), [])
+        entries = self.guardian_entries()
+        self.assertEqual(len(entries), 1)
+        gate = entries[0]["guardian_gate"]
+        self.assertEqual(gate["decision"], "pause_new")
+        self.assertEqual(gate["snapshot_state"], "ok")
+        self.assertEqual(gate["snapshot_freshness"], "stale")
+        self.assertGreater(gate["snapshot_age_seconds"], 300)
+        self.assertEqual(gate["max_snapshot_age_seconds"], 300)
+
+    def test_relaxed_policy_forwards_same_expired_snapshot(self):
+        flags = self.guardian_flags(
+            "ok", generated_at=time.time() - 3600.0)
+        proc = self.exec_guarded(
+            [*flags, "--guardian-policy", self.write_policy(7200)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(self.start_events()), 1)
+        gate = self.guardian_entries()[0]["guardian_gate"]
+        self.assertEqual(gate["decision"], "allow")
+        self.assertEqual(gate["max_snapshot_age_seconds"], 7200)
+
+    def test_tightened_policy_refuses_fresh_snapshot(self):
+        flags = self.guardian_flags(
+            "ok", generated_at=time.time() - 60.0)
+        proc = self.exec_guarded(
+            [*flags, "--guardian-policy", self.write_policy(30)])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(self.start_events(), [])
+        gate = self.guardian_entries()[0]["guardian_gate"]
+        self.assertEqual(gate["decision"], "pause_new")
+        self.assertEqual(gate["snapshot_freshness"], "stale")
+        self.assertEqual(gate["max_snapshot_age_seconds"], 30)
+
     def test_guardian_entry_skipped_by_routing_stats(self):
         entry = {"id": "fleet-local-x", "backend": "codex", "model": "m",
                  "status": "blocked", "fleet_guardian_gate": True,

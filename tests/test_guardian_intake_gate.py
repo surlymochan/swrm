@@ -102,6 +102,20 @@ class IntakeGuardianBase(unittest.TestCase):
                     drains=["lane:lane-1"]),
                 "subject": "lane:lane-1", "state": state_path,
                 "skip": True}
+        elif guardian in ("expired", "expired_relaxed", "tightened"):
+            # M52 slice 2 (#370): freshness + custom policy at intake.
+            age = 60.0 if guardian == "tightened" else 3600.0
+            cfg = {"snapshot": self.write_snapshot(
+                       "ok", generated_at=time.time() - age),
+                   "subject": "lane:lane-1", "state": state_path}
+            if guardian != "expired":
+                max_age = 30 if guardian == "tightened" else 7200
+                policy_path = pathlib.Path(self.tmp.name) / (
+                    "gpolicy-%d.json" % self._seq)
+                policy_path.write_text(json.dumps(
+                    {"max_snapshot_age_seconds": max_age}))
+                cfg["policy"] = str(policy_path)
+            dispatch["guardian"] = cfg
         elif guardian is not None:
             dispatch["guardian"] = guardian
         policy["dispatch"] = dispatch
@@ -327,6 +341,52 @@ class ThreeModeGateTests(IntakeGuardianBase):
                      if "guardian" in e["kind"]], [])
                 self.assertNotIn("guardian_gate",
                                  self.state()["tickets"][0])
+
+    def test_expired_blocks_all_modes_no_exec(self):
+        for mode in ("run", "batch", "fleet"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                trigger = trig("t-expired-" + mode)
+                ticket, decision = self.seed_ticket(trigger)
+                runner = self.runner(mode)
+                outcome = self.dispatch(
+                    mode, ticket, trigger, decision,
+                    self.policy(mode=mode, guardian="expired"), runner)
+                self.assertTrue(outcome["guardian_blocked"])
+                self.assertEqual(runner.calls, [])
+                self.assertEqual(self.state()["assignments"], [])
+                gate = outcome["guardian_gate"]
+                self.assertEqual(gate["decision"], "pause_new")
+                self.assertEqual(gate["snapshot_state"], "ok")
+                self.assertEqual(gate["snapshot_freshness"], "stale")
+                self.assertEqual(gate["max_snapshot_age_seconds"], 300)
+
+    def test_relaxed_policy_allows_tightened_blocks(self):
+        trigger = trig("t-relaxed")
+        ticket, decision = self.seed_ticket(trigger)
+        runner = self.runner("run")
+        outcome = self.dispatch(
+            "run", ticket, trigger, decision,
+            self.policy(guardian="expired_relaxed"), runner)
+        self.assertEqual(runner.calls, [ticket["id"]])
+        self.assertEqual(outcome["guardian_gate"]["decision"], "allow")
+        self.assertEqual(
+            outcome["guardian_gate"]["max_snapshot_age_seconds"], 7200)
+
+        self.setUp()
+        trigger = trig("t-tightened")
+        ticket, decision = self.seed_ticket(trigger)
+        runner = self.runner("run")
+        outcome = self.dispatch(
+            "run", ticket, trigger, decision,
+            self.policy(guardian="tightened"), runner)
+        self.assertTrue(outcome["guardian_blocked"])
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(outcome["guardian_gate"]["decision"], "pause_new")
+        self.assertEqual(
+            outcome["guardian_gate"]["snapshot_freshness"], "stale")
+        self.assertEqual(
+            outcome["guardian_gate"]["max_snapshot_age_seconds"], 30)
 
     def test_unreadable_snapshot_blocks(self):
         trigger = trig("t-unreadable")

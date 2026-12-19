@@ -106,6 +106,37 @@ class BatchGuardianGateUnitTests(unittest.TestCase):
         self.assertFalse(blocked)
         self.assertEqual(record["decision"], "bypassed")
 
+    # M52 slice 2 (#370): expired snapshot + custom policy at batch entry.
+    def test_expired_ok_blocks_and_policy_relax_tighten(self):
+        expired = self.write("expired.json",
+                             snapshot("ok", time.time() - 3600.0))
+        record, blocked = xs.batch_guardian_gate(self.spec(
+            guardian_snapshot=expired, guardian_subject="lane:lane-1"))
+        self.assertTrue(blocked)
+        self.assertEqual(record["decision"], "pause_new")
+        self.assertEqual(record["snapshot_freshness"], "stale")
+        self.assertEqual(record["max_snapshot_age_seconds"], 300)
+        relaxed = self.write("relaxed.json",
+                             {"max_snapshot_age_seconds": 7200})
+        record, blocked = xs.batch_guardian_gate(self.spec(
+            guardian_snapshot=expired, guardian_subject="lane:lane-1",
+            guardian_policy=relaxed,
+            guardian_state=os.path.join(self.tmp.name, "state2.json")))
+        self.assertFalse(blocked)
+        self.assertEqual(record["decision"], "allow")
+        self.assertEqual(record["max_snapshot_age_seconds"], 7200)
+        fresh = self.write("fresh.json", snapshot("ok", time.time() - 60.0))
+        tightened = self.write("tightened.json",
+                               {"max_snapshot_age_seconds": 30})
+        record, blocked = xs.batch_guardian_gate(self.spec(
+            guardian_snapshot=fresh, guardian_subject="lane:lane-1",
+            guardian_policy=tightened,
+            guardian_state=os.path.join(self.tmp.name, "state3.json")))
+        self.assertTrue(blocked)
+        self.assertEqual(record["decision"], "pause_new")
+        self.assertEqual(record["snapshot_freshness"], "stale")
+        self.assertEqual(record["max_snapshot_age_seconds"], 30)
+
     def test_spec_fields_from_args(self):
         args = argparse.Namespace(
             guardian_snapshot="s.json", guardian_subject="lane:lane-1",
@@ -212,6 +243,29 @@ class BatchGuardianGateTests(test_batch.FakeFleetFixture, unittest.TestCase):
         self.assertEqual(row["status"], "done")
         self.assertEqual(row["guardian_gate"]["decision"], "bypassed")
 
+    def test_expired_snapshot_blocks_every_card_without_exec(self):
+        # M52 slice 2 (#370): an expired ok snapshot pauses the batch;
+        # a relaxed policy on the spec lets the same snapshot dispatch.
+        (self.cards / "one.md").write_text("first card")
+        counter = self.launch_counter()
+        args = self.guardian_args(
+            "ok", generated_at=time.time() - 3600.0)
+        rc, summary, _ = self.run_batch(**args)
+        self.assertEqual(rc, 1)
+        self.assertEqual(counter.call_count, 0)
+        row = summary["cards"][0]
+        self.assertEqual(row["status"], "blocked")
+        self.assertEqual(row["guardian_gate"]["decision"], "pause_new")
+        self.assertEqual(row["guardian_gate"]["snapshot_freshness"],
+                         "stale")
+        blocked = [e for e in self.ledger_entries()
+                   if e.get("blocked_by") == "guardian-gate"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(
+            blocked[0]["guardian_gate"]["snapshot_freshness"], "stale")
+        self.assertEqual(
+            blocked[0]["guardian_gate"]["max_snapshot_age_seconds"], 300)
+
     def test_unreadable_snapshot_blocks_without_exec(self):
         (self.cards / "one.md").write_text("first card")
         counter = self.launch_counter()
@@ -237,10 +291,10 @@ class GraphGuardianDryRunTests(unittest.TestCase):
                        "cards": [{"id": "a", "task": "do a"}]}, handle)
         self.state_path = os.path.join(self.tmp.name, "state.json")
 
-    def write_snapshot(self, state):
+    def write_snapshot(self, state, **kwargs):
         path = os.path.join(self.tmp.name, "snapshot.json")
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump(snapshot(state), handle)
+            json.dump(snapshot(state, **kwargs), handle)
         return path
 
     def args(self, **overrides):
@@ -286,6 +340,34 @@ class GraphGuardianDryRunTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["guardian_gate"]["decision"], "pause_new")
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_dry_run_expired_fails_loud_relaxed_policy_allows(self):
+        # M52 slice 2 (#370): graph entry honours freshness + policy.
+        expired = self.write_snapshot(
+            "ok", generated_at=time.time() - 3600.0)
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(ValueError):
+            xs.cmd_run_graph(
+                self.args(guardian_snapshot=expired,
+                          guardian_subject="lane:lane-1"),
+                xs.load_policy(), custom_backends=[])
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["guardian_gate"]["decision"], "pause_new")
+        self.assertEqual(payload["guardian_gate"]["snapshot_freshness"],
+                         "stale")
+        self.assertFalse(os.path.exists(self.state_path))
+        policy_path = os.path.join(self.tmp.name, "policy.json")
+        with open(policy_path, "w", encoding="utf-8") as handle:
+            json.dump({"max_snapshot_age_seconds": 7200}, handle)
+        out = self.dry_run(guardian_snapshot=expired,
+                           guardian_subject="lane:lane-1",
+                           guardian_policy=policy_path)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["guardian_gate"]["decision"], "allow")
+        self.assertEqual(
+            out["guardian_gate"]["max_snapshot_age_seconds"], 7200)
         self.assertFalse(os.path.exists(self.state_path))
 
 

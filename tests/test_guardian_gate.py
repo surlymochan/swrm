@@ -160,6 +160,40 @@ class GuardianGateTest(unittest.TestCase):
         self.assertEqual(first["consecutive_bad"],
                          second["consecutive_bad"])
 
+    # M52 slice 2 (#370): expired-snapshot fail-closed + custom
+    # max_snapshot_age_seconds policy must take effect at the run entry.
+    def policy_file(self, max_age):
+        return self.write("policy-%s.json" % max_age,
+                          {"max_snapshot_age_seconds": max_age})
+
+    def test_expired_ok_snapshot_blocks_pause_new(self):
+        record, blocked = self.gate(
+            snapshot("ok", time.time() - 3600.0))
+        self.assertTrue(blocked)
+        self.assertEqual(record["decision"], "pause_new")
+        self.assertEqual(record["snapshot_state"], "ok")
+        self.assertEqual(record["snapshot_freshness"], "stale")
+        self.assertGreater(record["snapshot_age_seconds"], 300)
+        self.assertEqual(record["max_snapshot_age_seconds"], 300)
+
+    def test_relaxed_policy_allows_same_expired_snapshot(self):
+        record, blocked = self.gate(
+            snapshot("ok", time.time() - 3600.0),
+            guardian_policy=self.policy_file(7200))
+        self.assertFalse(blocked)
+        self.assertEqual(record["decision"], "allow")
+        self.assertEqual(record["snapshot_freshness"], "fresh")
+        self.assertEqual(record["max_snapshot_age_seconds"], 7200)
+
+    def test_tightened_policy_blocks_fresh_snapshot(self):
+        record, blocked = self.gate(
+            snapshot("ok", time.time() - 60.0),
+            guardian_policy=self.policy_file(30))
+        self.assertTrue(blocked)
+        self.assertEqual(record["decision"], "pause_new")
+        self.assertEqual(record["snapshot_freshness"], "stale")
+        self.assertEqual(record["max_snapshot_age_seconds"], 30)
+
 
 if __name__ == "__main__":
     unittest.main()

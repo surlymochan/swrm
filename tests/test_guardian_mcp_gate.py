@@ -82,7 +82,12 @@ class McpGuardianBase(unittest.TestCase):
             return None
         if kind == "empty":
             return {}
-        snap_state = "ok" if kind == "ok" else "drained"
+        snap_state = "ok" if kind in (
+            "ok", "expired", "expired_relaxed", "tightened") else "drained"
+        if kind in ("expired", "expired_relaxed"):
+            generated_at = time.time() - 3600.0
+        elif kind == "tightened":
+            generated_at = time.time() - 60.0
         path = pathlib.Path(self.tmp.name) / f"snapshot-{self._seq}.json"
         path.write_text(json.dumps(snapshot(
             snap_state, generated_at,
@@ -91,6 +96,14 @@ class McpGuardianBase(unittest.TestCase):
                "state": state_path}
         if kind == "bypass":
             cfg["skip"] = True
+        if kind in ("expired_relaxed", "tightened"):
+            # M52 slice 2 (#370): custom policy must reach the child run.
+            max_age = 30 if kind == "tightened" else 7200
+            policy_path = pathlib.Path(self.tmp.name) / (
+                "gpolicy-%d.json" % self._seq)
+            policy_path.write_text(json.dumps(
+                {"max_snapshot_age_seconds": max_age}))
+            cfg["policy"] = str(policy_path)
         return cfg
 
     def dispatch(self, kind):
@@ -220,6 +233,36 @@ class DispatchGateTests(McpGuardianBase):
         run = tool_text(resp)["run"]
         self.assertEqual(run["error_class"], "guardian_snapshot_unreadable")
         self.assertEqual(run["guardian_gate"]["action"], "blocked")
+
+    def test_expired_blocks_no_exec_recorded(self):
+        resp = self.dispatch("expired")
+        self.assertTrue(resp["result"]["isError"])
+        run = tool_text(resp)["run"]
+        self.assertEqual(run["status"], "unroutable")
+        self.assertEqual(run["error_class"], "guardian_blocked")
+        gate = run["guardian_gate"]
+        self.assertEqual(gate["decision"], "pause_new")
+        self.assertEqual(gate["snapshot_state"], "ok")
+        self.assertEqual(gate["snapshot_freshness"], "stale")
+        self.assertGreater(gate["snapshot_age_seconds"], 300)
+        self.assertEqual(gate["max_snapshot_age_seconds"], 300)
+        entry = self.ledger_entry(run["id"])
+        self.assertEqual(
+            entry["guardian_gate"]["snapshot_freshness"], "stale")
+
+    def test_relaxed_policy_allows_tightened_blocks(self):
+        resp = self.dispatch("expired_relaxed")
+        self.assertNotIn("isError", resp["result"], tool_text(resp))
+        gate = tool_text(resp)["guardian_gate"]
+        self.assertEqual(gate["decision"], "allow")
+        self.assertEqual(gate["max_snapshot_age_seconds"], 7200)
+
+        resp = self.dispatch("tightened")
+        self.assertTrue(resp["result"]["isError"])
+        gate = tool_text(resp)["run"]["guardian_gate"]
+        self.assertEqual(gate["decision"], "pause_new")
+        self.assertEqual(gate["snapshot_freshness"], "stale")
+        self.assertEqual(gate["max_snapshot_age_seconds"], 30)
 
     def test_drain_never_cleared_and_blocks_again(self):
         cfg = self.guardian("drained")

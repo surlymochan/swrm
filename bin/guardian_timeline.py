@@ -23,8 +23,16 @@ This module is a read-only aggregator over those existing records:
   open at the last event is marked open, never silently closed),
   blocked/allowed/bypassed/error counts split by entry point, and
   deduped notifications: consecutive identical
-  (decision, snapshot_state) events collapse into one notification
-  with a repeat count and first/last timestamps.
+  (decision, snapshot_state, snapshot_freshness,
+  max_snapshot_age_seconds) events collapse into one notification
+  with a repeat count and first/last timestamps, so an
+  expired-evidence pause never folds into a fresh down pause.
+- Snapshot freshness (M52, #370) is carried through explicitly:
+  notifications, pause episodes and the per-subject latest fields
+  expose snapshot_freshness / snapshot_age_seconds /
+  max_snapshot_age_seconds. Legacy ledger records written before
+  the freshness gate lack the fields and surface as null, never
+  as a crash or an invented value.
 - A bypass is recorded inside an episode but never ends it; only an
   ``allow`` decision closes an episode. An ``error`` decision (gate
   inputs unreadable) blocks dispatch but is not a health pause, so it
@@ -41,6 +49,7 @@ network, no LLM. No existing subcommand signature, CLI name, bin path,
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 
@@ -58,6 +67,28 @@ def _num(value):
     if isinstance(value, (int, float)):
         return float(value)
     return None
+
+
+def _freshness_fields(record):
+    """(freshness, age, max_age) from a guardian record, null-safe.
+
+    Records predating the M52 freshness gate carry none of the
+    fields; malformed values degrade to None rather than crashing
+    the read-only aggregation.
+    """
+    freshness = record.get("snapshot_freshness")
+    if not isinstance(freshness, str) or not freshness:
+        freshness = None
+    else:
+        freshness = freshness[:64]
+    age = _num(record.get("snapshot_age_seconds"))
+    if age is not None and not math.isfinite(age):
+        age = None
+    max_age = record.get("max_snapshot_age_seconds")
+    if isinstance(max_age, bool) or not isinstance(max_age, (int, float)) \
+            or not math.isfinite(max_age):
+        max_age = None
+    return freshness, age, max_age
 
 
 def _entry_point(entry):
@@ -89,10 +120,14 @@ def _event(entry):
         ts = _num(entry.get("ts"))
     if ts is None:
         ts = _num(entry.get("created_at"))
+    freshness, age, max_age = _freshness_fields(record)
     return {
         "subject": subject,
         "decision": decision,
         "snapshot_state": record.get("snapshot_state"),
+        "snapshot_freshness": freshness,
+        "snapshot_age_seconds": age,
+        "max_snapshot_age_seconds": max_age,
         "entry_point": _entry_point(entry),
         "ts": ts,
         "dry_run": bool(record.get("dry_run")),
@@ -131,8 +166,10 @@ def read_ledger(path):
     return events, stats
 
 
-def _fingerprint(subject, decision, snapshot_state, first_ts):
-    raw = "%s|%s|%s|%s" % (subject, decision, snapshot_state, first_ts)
+def _fingerprint(subject, decision, snapshot_state, freshness,
+                 max_age, first_ts):
+    raw = "%s|%s|%s|%s|%s|%s" % (subject, decision, snapshot_state,
+                                  freshness, max_age, first_ts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
@@ -156,20 +193,33 @@ def _subject_timeline(subject, events, state_entry):
         last = notifications[-1] if notifications else None
         if (last is not None
                 and last["decision"] == event["decision"]
-                and last["snapshot_state"] == event["snapshot_state"]):
+                and last["snapshot_state"] == event["snapshot_state"]
+                and last["snapshot_freshness"]
+                == event["snapshot_freshness"]
+                and last["max_snapshot_age_seconds"]
+                == event["max_snapshot_age_seconds"]):
             last["repeats"] += 1
             if event["ts"] is not None:
                 last["last_ts"] = event["ts"]
+            if event["snapshot_age_seconds"] is not None:
+                # Age grows between repeats; surface the latest.
+                last["snapshot_age_seconds"] = \
+                    event["snapshot_age_seconds"]
             continue
         notifications.append({
             "decision": event["decision"],
             "snapshot_state": event["snapshot_state"],
+            "snapshot_freshness": event["snapshot_freshness"],
+            "snapshot_age_seconds": event["snapshot_age_seconds"],
+            "max_snapshot_age_seconds":
+                event["max_snapshot_age_seconds"],
             "first_ts": event["ts"],
             "last_ts": event["ts"],
             "repeats": 1,
-            "fingerprint": _fingerprint(subject, event["decision"],
-                                         event["snapshot_state"],
-                                         event["ts"]),
+            "fingerprint": _fingerprint(
+                subject, event["decision"], event["snapshot_state"],
+                event["snapshot_freshness"],
+                event["max_snapshot_age_seconds"], event["ts"]),
         })
 
     episodes = []
@@ -184,6 +234,9 @@ def _subject_timeline(subject, events, state_entry):
                 "blocked": 0,
                 "bypassed": 0,
                 "snapshot_states": [],
+                "snapshot_freshnesses": [],
+                "snapshot_age_seconds": None,
+                "max_snapshot_age_seconds": [],
             }
             episodes.append(open_episode)
         if open_episode is not None:
@@ -192,6 +245,21 @@ def _subject_timeline(subject, events, state_entry):
                 state = event["snapshot_state"]
                 if state and state not in open_episode["snapshot_states"]:
                     open_episode["snapshot_states"].append(state)
+                freshness = event["snapshot_freshness"]
+                if freshness and freshness not in \
+                        open_episode["snapshot_freshnesses"]:
+                    open_episode["snapshot_freshnesses"].append(freshness)
+                age = event["snapshot_age_seconds"]
+                if age is not None and (
+                        open_episode["snapshot_age_seconds"] is None
+                        or age > open_episode["snapshot_age_seconds"]):
+                    # Worst (oldest) evidence seen during the pause.
+                    open_episode["snapshot_age_seconds"] = age
+                max_age = event["max_snapshot_age_seconds"]
+                if max_age is not None and max_age not in \
+                        open_episode["max_snapshot_age_seconds"]:
+                    open_episode["max_snapshot_age_seconds"].append(
+                        max_age)
             elif event["decision"] == "bypassed":
                 open_episode["bypassed"] += 1
             elif event["decision"] == "allow":
@@ -217,9 +285,15 @@ def _subject_timeline(subject, events, state_entry):
             last_change = note["first_ts"]
             break
 
+    latest = events[-1] if events else {}
     return {
         "subject": subject,
         "current_decision": current,
+        "latest_snapshot_freshness": latest.get("snapshot_freshness"),
+        "latest_snapshot_age_seconds":
+            latest.get("snapshot_age_seconds"),
+        "latest_max_snapshot_age_seconds":
+            latest.get("max_snapshot_age_seconds"),
         "last_change_at": last_change,
         "events": len(events),
         "totals": totals,
