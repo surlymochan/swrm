@@ -175,5 +175,182 @@ class DecideTest(unittest.TestCase):
             self.assertEqual(rc, 3)
 
 
+class SnapshotFreshnessTest(unittest.TestCase):
+    """M52 slice 1: expired snapshots fail closed (#367)."""
+
+    def test_fresh_ok_allows_with_age_fields(self):
+        decision, _ = ga.decide(snapshot("ok", 1000.0), "lane:lane-1",
+                                now=1100.0)
+        self.assertEqual(decision["decision"], "allow")
+        self.assertEqual(decision["snapshot_freshness"], "fresh")
+        self.assertEqual(decision["snapshot_age_seconds"], 100.0)
+        self.assertEqual(decision["max_snapshot_age_seconds"], 300)
+        self.assertEqual(decision["effective_state"], "ok")
+        self.assertEqual(decision["snapshot_state"], "ok")
+
+    def test_age_at_limit_is_fresh_over_limit_pauses(self):
+        at, _ = ga.decide(snapshot("ok", 1000.0), "lane:lane-1",
+                          now=1300.0)
+        self.assertEqual(at["decision"], "allow")
+        over, _ = ga.decide(snapshot("ok", 1000.0), "lane:lane-1",
+                            now=1300.5)
+        self.assertEqual(over["decision"], "pause_new")
+        self.assertEqual(over["snapshot_freshness"], "stale")
+        self.assertEqual(over["effective_state"], "stale")
+        # Original state preserved for audit.
+        self.assertEqual(over["snapshot_state"], "ok")
+        self.assertEqual(over["underlying_state"], "ok")
+        self.assertTrue(any(r.startswith("snapshot_stale")
+                            for r in over["reasons"]))
+
+    def test_missing_or_unparseable_generated_at_never_allows(self):
+        for generated in (None, "not-a-time", True, float("nan"),
+                          float("inf"), {}, []):
+            snap = snapshot("ok", 1000.0)
+            if generated is None:
+                del snap["generated_at"]
+            else:
+                snap["generated_at"] = generated
+            decision, _ = ga.decide(snap, "lane:lane-1", now=1000.0)
+            self.assertEqual(decision["decision"], "pause_new", generated)
+            self.assertIn(decision["snapshot_freshness"],
+                          ("missing", "invalid"))
+            self.assertIsNone(decision["snapshot_age_seconds"])
+            self.assertEqual(decision["effective_state"], "stale")
+
+    def test_future_timestamp_beyond_skew_pauses_within_skew_ok(self):
+        within, _ = ga.decide(snapshot("ok", 1060.0), "lane:lane-1",
+                              now=1000.0)
+        self.assertEqual(within["decision"], "allow")
+        self.assertEqual(within["snapshot_age_seconds"], -60.0)
+        beyond, _ = ga.decide(snapshot("ok", 1060.5), "lane:lane-1",
+                              now=1000.0)
+        self.assertEqual(beyond["decision"], "pause_new")
+        self.assertEqual(beyond["snapshot_freshness"], "future")
+        self.assertTrue(any(r.startswith("snapshot_future")
+                            for r in beyond["reasons"]))
+
+    def test_same_snapshot_idempotent_only_while_fresh(self):
+        snap = snapshot("ok", 1000.0)
+        first, state = ga.decide(snap, "lane:lane-1", now=1000.0)
+        again, state = ga.decide(snap, "lane:lane-1", state=state,
+                                 now=1200.0)
+        self.assertEqual(first, again)
+        # Crossing the age limit must re-decide, not replay the allow.
+        crossed, state = ga.decide(snap, "lane:lane-1", state=state,
+                                   now=1400.0)
+        self.assertEqual(crossed["decision"], "pause_new")
+        self.assertEqual(crossed["snapshot_freshness"], "stale")
+
+    def test_repeated_expired_decide_no_transition_storm(self):
+        snap = snapshot("ok", 1000.0)
+        state = None
+        decisions = []
+        for now in (1400.0, 1500.0, 1600.0, 1700.0):
+            decision, state = ga.decide(snap, "lane:lane-1", state=state,
+                                        now=now)
+            decisions.append(decision)
+        self.assertEqual([d["decision"] for d in decisions],
+                         ["pause_new"] * 4)
+        entry = state["subjects"]["lane:lane-1"]
+        self.assertEqual(len(entry["transitions"]), 1)
+        self.assertEqual(decisions[-1]["consecutive_bad"],
+                         decisions[0]["consecutive_bad"])
+        self.assertEqual(decisions[-1]["transitions_in_window"], 1)
+
+    def test_repeated_missing_timestamp_bounded(self):
+        snap = snapshot("ok", 1000.0)
+        del snap["generated_at"]
+        state = None
+        for now in (1000.0, 1100.0, 1200.0):
+            decision, state = ga.decide(snap, "lane:lane-1", state=state,
+                                        now=now)
+        self.assertEqual(decision["decision"], "pause_new")
+        entry = state["subjects"]["lane:lane-1"]
+        self.assertLessEqual(len(entry["transitions"]), 1)
+        self.assertEqual(decision["consecutive_bad"], 1)
+
+    def test_fresh_snapshot_recovers_via_threshold_and_cooldown(self):
+        policy = {"good_threshold": 2, "cooldown_seconds": 60}
+        snap = snapshot("ok", 1000.0)
+        decision, state = ga.decide(snap, "lane:lane-1", policy=policy,
+                                    now=1400.0)
+        self.assertEqual(decision["decision"], "pause_new")
+        # Fresh ok snapshots: first below good_threshold, second meets
+        # it but cooldown (until 1460) still holds, third releases.
+        seq = [(1420.0, "pause_new"), (1440.0, "pause_new"),
+               (1470.0, "allow")]
+        for ts, expected in seq:
+            decision, state = ga.decide(snapshot("ok", ts), "lane:lane-1",
+                                        state=state, policy=policy,
+                                        now=ts)
+            self.assertEqual(decision["decision"], expected, ts)
+        self.assertEqual(decision["snapshot_freshness"], "fresh")
+
+    def test_policy_clamp_disable_and_illegal(self):
+        # Explicit disable: 0 or null. Old ok then allows (documented
+        # opt-out), but hard states still pause.
+        for policy in ({"max_snapshot_age_seconds": 0},
+                        {"max_snapshot_age_seconds": None}):
+            decision, _ = ga.decide(snapshot("ok", 1000.0), "lane:lane-1",
+                                    policy=policy, now=99999.0)
+            self.assertEqual(decision["decision"], "allow", policy)
+            self.assertEqual(decision["snapshot_freshness"], "disabled")
+            self.assertIsNone(decision["max_snapshot_age_seconds"])
+            down, _ = ga.decide(snapshot("down", 1000.0), "lane:lane-1",
+                                policy=policy, now=99999.0)
+            self.assertEqual(down["decision"], "pause_new", policy)
+        # Illegal values fall back to the 300s default.
+        for bad in (-5, "soon", True, float("nan")):
+            decision, _ = ga.decide(snapshot("ok", 1000.0), "lane:lane-1",
+                                    policy={"max_snapshot_age_seconds": bad},
+                                    now=1400.0)
+            self.assertEqual(decision["decision"], "pause_new", bad)
+            self.assertEqual(decision["max_snapshot_age_seconds"], 300)
+        # Oversized values are clamped to the bound, not honoured raw.
+        decision, _ = ga.decide(
+            snapshot("ok", 1000.0), "lane:lane-1",
+            policy={"max_snapshot_age_seconds": 10 ** 12}, now=1000.0)
+        self.assertEqual(decision["max_snapshot_age_seconds"], 86400 * 7)
+        # A tighter configured limit is honoured.
+        decision, _ = ga.decide(
+            snapshot("ok", 1000.0), "lane:lane-1",
+            policy={"max_snapshot_age_seconds": 30}, now=1031.0)
+        self.assertEqual(decision["decision"], "pause_new")
+        self.assertEqual(decision["max_snapshot_age_seconds"], 30)
+
+    def test_freshness_pause_not_bypassed_by_soft_policy_or_budget(self):
+        # pause_states excluding stale must not allow an expired ok.
+        decision, _ = ga.decide(snapshot("ok", 1000.0), "lane:lane-1",
+                                policy={"pause_states": []}, now=1400.0)
+        self.assertEqual(decision["decision"], "pause_new")
+        # Exhausted transition budget must not hold an allow either.
+        policy = {"bad_threshold": 1, "good_threshold": 1,
+                  "cooldown_seconds": 0, "budget_max_transitions": 2,
+                  "budget_window_seconds": 3600}
+        state = None
+        for snap_state, ts in (("degraded", 1000.0), ("ok", 1060.0)):
+            _, state = ga.decide(snapshot(snap_state, ts), "lane:lane-1",
+                                 state=state, policy=policy, now=ts)
+        decision, _ = ga.decide(snapshot("ok", 1060.0), "lane:lane-1",
+                                state=state, policy=policy, now=2000.0)
+        self.assertEqual(decision["decision"], "pause_new")
+        self.assertEqual(decision["snapshot_freshness"], "stale")
+
+    def test_hard_states_unchanged_and_drain_never_cleared(self):
+        for snap_state in ("down", "drained"):
+            snap = snapshot(snap_state, 1000.0, drains=["lane:lane-1"])
+            decision, state = ga.decide(snap, "lane:lane-1", now=99999.0)
+            self.assertEqual(decision["decision"], "pause_new", snap_state)
+            self.assertEqual(decision["effective_state"], snap_state)
+            self.assertNotIn("drains", json.dumps(state))
+        # Fresh drained snapshot still pauses immediately.
+        decision, _ = ga.decide(
+            snapshot("drained", 1000.0, drains=["lane:lane-1"]),
+            "lane:lane-1", now=1000.0)
+        self.assertEqual(decision["decision"], "pause_new")
+        self.assertEqual(decision["snapshot_freshness"], "fresh")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -31,8 +32,10 @@ xs = _load.load()
 fxs = test_batch.xs
 
 
-def snapshot(state, generated_at=1000.0, subject="lane:lane-1", drains=None):
+def snapshot(state, generated_at=None, subject="lane:lane-1", drains=None):
     kind, _, subject_id = subject.partition(":")
+    if generated_at is None:
+        generated_at = time.time()
     return {
         "schema": "guardian-observe/1",
         "generated_at": generated_at,
@@ -80,7 +83,7 @@ class BatchGuardianGateUnitTests(unittest.TestCase):
         self.assertFalse(blocked)
         self.assertEqual(record["decision"], "allow")
         drained = self.write("drained.json", snapshot(
-            "drained", generated_at=2000.0, drains=["lane:lane-1"]))
+            "drained", drains=["lane:lane-1"]))
         record, blocked = xs.batch_guardian_gate(self.spec(
             guardian_snapshot=drained, guardian_subject="lane:lane-1"))
         self.assertTrue(blocked)

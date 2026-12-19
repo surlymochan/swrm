@@ -18,6 +18,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -27,8 +28,10 @@ import _load  # noqa: E402
 xs = _load.load()
 
 
-def snapshot(state, generated_at=1000.0, subject="lane:lane-1", drains=None):
+def snapshot(state, generated_at=None, subject="lane:lane-1", drains=None):
     kind, _, subject_id = subject.partition(":")
+    if generated_at is None:
+        generated_at = time.time()
     return {
         "schema": "guardian-observe/1",
         "generated_at": generated_at,
@@ -74,7 +77,7 @@ class IntakeGuardianBase(unittest.TestCase):
         # state file: M43 decisions are idempotent per snapshot, so
         # reusing either would replay the previous scenario's verdict.
         self._seq += 1
-        generated_at = 1000.0 + self._seq * 1000.0
+        generated_at = time.time() - 100.0 + self._seq
         state_path = str(pathlib.Path(self.tmp.name)
                          / f"gstate-{self._seq}.json")
         self.state_path = state_path

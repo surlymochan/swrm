@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -11,8 +12,10 @@ import _load
 xs = _load.load()
 
 
-def snapshot(state, generated_at=1000.0, subject="lane:lane-1", drains=None):
+def snapshot(state, generated_at=None, subject="lane:lane-1", drains=None):
     kind, _, subject_id = subject.partition(":")
+    if generated_at is None:
+        generated_at = time.time()
     return {
         "schema": "guardian-observe/1",
         "generated_at": generated_at,
@@ -85,9 +88,10 @@ class GuardianGateTest(unittest.TestCase):
             self.assertNotIn("drains", handle.read())
 
     def test_degraded_hysteresis_across_snapshots(self):
-        _record, blocked = self.gate(snapshot("degraded", 1000.0))
+        base = time.time() - 120.0
+        _record, blocked = self.gate(snapshot("degraded", base))
         self.assertFalse(blocked)  # below bad_threshold=2, holding allow
-        record, blocked = self.gate(snapshot("degraded", 1060.0))
+        record, blocked = self.gate(snapshot("degraded", base + 60.0))
         self.assertTrue(blocked)
         self.assertEqual(record["decision"], "pause_new")
 
@@ -96,7 +100,7 @@ class GuardianGateTest(unittest.TestCase):
         record, blocked = self.gate(snap)
         self.assertEqual(record["snapshot_state"], "unknown")
         self.assertFalse(blocked)  # first soft snapshot: hysteresis holds
-        snap["generated_at"] = 1060.0
+        snap["generated_at"] = snap["generated_at"] + 60.0
         record, blocked = self.gate(snap)
         self.assertTrue(blocked)
 
@@ -149,8 +153,9 @@ class GuardianGateTest(unittest.TestCase):
     def test_same_snapshot_redecide_is_idempotent(self):
         # Detached dispatch: parent gates, child re-gates the same
         # snapshot; hysteresis/budget must not double-count.
-        first, _ = self.gate(snapshot("degraded", 1000.0))
-        second, blocked = self.gate(snapshot("degraded", 1000.0))
+        stamp = time.time() - 60.0
+        first, _ = self.gate(snapshot("degraded", stamp))
+        second, blocked = self.gate(snapshot("degraded", stamp))
         self.assertFalse(blocked)
         self.assertEqual(first["consecutive_bad"],
                          second["consecutive_bad"])
