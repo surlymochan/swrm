@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guardian stage 12: single-cycle pipeline (M53, #372/#373).
+"""Guardian stages 12-13: cycle pipeline + supervision (M53/M54).
 
 One bounded cycle runs the producer chain that used to be four manual
 CLI invocations, in order:
@@ -27,9 +27,20 @@ State directory layout (``--state-dir``)::
 Safety semantics:
 
 - Bounded: ``--once`` (the default) runs one cycle;
-  ``--interval`` + ``--max-cycles`` runs a finite loop. An interval
-  without a max-cycles cap is refused -- there is no resident
-  unbounded mode. Interval, cycle count and total span are clamped
+  ``--interval`` + ``--max-cycles`` runs a finite loop that stops
+  at the first failed cycle. ``--loop`` (M54, #377) is the opt-in
+  supervised mode: it also requires ``--max-cycles`` (no resident
+  unbounded mode), but a single failed cycle does not kill the
+  supervisor -- it waits with capped exponential backoff and
+  continues; ``--max-consecutive-failures`` consecutive failures
+  stop it fail-closed. Every supervised cycle appends one line to
+  the history ledger (``history.jsonl``, atomic append) and the
+  supervisor appends a final stop record naming the reason;
+  ``--history-summary`` reads the ledger back read-only. A stop
+  file (default ``<state-dir>/stop``, never auto-cleared) or
+  SIGINT/SIGTERM stops gracefully: the current cycle finishes,
+  the wait between cycles is interruptible, and no half-written
+  state is left. Interval, cycle count and total span are clamped
   like the M49/M51 loops.
 - No overlap: the lock is held for the whole run. A second run on
   the same state directory fails loud (exit 4) and writes nothing.
@@ -50,9 +61,11 @@ Safety semantics:
   nothing here dispatches work or kills in-flight work. Admission
   decisions only gate *new* assignments, as in stage 2.
 
-Exit codes: 0 cycle(s) completed (a ``pause_new`` decision is a
-valid outcome, carried in the report), 1 stage failure, 2 usage /
-configuration error, 4 lock held by a live cycle.
+Exit codes: 0 cycle(s) completed or graceful stop (a
+``pause_new`` decision is a valid outcome, carried in the
+report), 1 stage failure / consecutive-failure limit / loop
+ending on a failed cycle, 2 usage / configuration error, 4 lock
+held by a live cycle or supervisor.
 
 Stdlib only, opt-in, no network, no LLM. No existing subcommand
 signature, CLI name, bin path, ``OPENSWARM_*`` variable or SKILL
@@ -64,6 +77,7 @@ import importlib.util
 import json
 import math
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -72,6 +86,9 @@ from datetime import datetime, timezone
 
 SCHEMA_REPORT = "guardian-cycle/1"
 SCHEMA_RUN = "guardian-cycle-run/1"
+SCHEMA_SUPERVISE = "guardian-supervise/1"
+SCHEMA_HISTORY = "guardian-history/1"
+SCHEMA_HISTORY_SUMMARY = "guardian-history-summary/1"
 
 SNAPSHOT_NAME = "snapshot.json"
 INVENTORY_NAME = "inventory.json"
@@ -80,6 +97,8 @@ ADMISSION_STATE_NAME = "admission-state.json"
 REPORT_NAME = "report.json"
 LOCK_NAME = "cycle.lock"
 DRAINS_NAME = "drains.json"
+HISTORY_NAME = "history.jsonl"
+STOP_NAME = "stop"
 
 DEFAULT_INTERVAL_S = 60.0
 MAX_INTERVAL_S = 3600.0
@@ -93,6 +112,10 @@ MAX_STAGE_TIMEOUT_S = 3600.0
 LOCK_STALE_AFTER_S = MAX_SPAN_S + MAX_STAGE_TIMEOUT_S
 MAX_SUBJECTS = 1000
 MAX_ERROR_LEN = 500
+DEFAULT_BACKOFF_MAX_S = 300.0
+MAX_BACKOFF_S = 3600.0
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+MAX_CONSECUTIVE_FAILURES = 1000
 
 
 def _load_sibling(name):
@@ -166,24 +189,50 @@ def effective_cycle_count(interval, max_cycles):
     return count
 
 
-def validate_loop(once, interval, max_cycles):
+def validate_loop(once, interval, max_cycles, loop=False):
     """Resolve loop args to (interval, count) or raise ValueError.
 
     ``--interval`` without ``--max-cycles`` is an unbounded loop and
-    is refused; ``--once`` conflicts with a multi-cycle loop.
+    is refused; ``--loop`` (supervised mode) likewise requires
+    ``--max-cycles``; ``--once`` conflicts with any loop.
     """
+    if loop and max_cycles is None:
+        raise ValueError(
+            "--loop requires --max-cycles: unbounded supervision is "
+            "refused (use --once for a single cycle)")
     if interval is not None and max_cycles is None:
         raise ValueError(
             "--interval requires --max-cycles: unbounded loops are "
             "refused (use --once for a single cycle)")
-    if once and (interval is not None
+    if once and (loop or interval is not None
                  or (max_cycles is not None and max_cycles > 1)):
-        raise ValueError("--once conflicts with --interval/--max-cycles")
+        raise ValueError("--once conflicts with --loop/--interval/"
+                         "--max-cycles")
     if max_cycles is None:
         return 0.0, 1
     interval = clamp_interval(
         DEFAULT_INTERVAL_S if interval is None else interval)
     return interval, effective_cycle_count(interval, max_cycles)
+
+
+def clamp_backoff(value, default):
+    if not _finite(value) or value < 0:
+        return default
+    return min(float(value), MAX_BACKOFF_S)
+
+
+def clamp_max_consecutive_failures(value):
+    if not _finite(value):
+        return DEFAULT_MAX_CONSECUTIVE_FAILURES
+    return min(max(int(value), 1), MAX_CONSECUTIVE_FAILURES)
+
+
+def backoff_delay(consecutive_failures, base, cap):
+    """Capped exponential backoff: base, 2*base, 4*base, ... <= cap."""
+    if consecutive_failures < 1 or base <= 0:
+        return 0.0
+    exponent = min(consecutive_failures - 1, 30)
+    return min(cap, base * (2.0 ** exponent))
 
 
 def validate_subjects(subjects):
@@ -200,6 +249,88 @@ def validate_subjects(subjects):
     if len(valid) > MAX_SUBJECTS:
         raise ValueError("too many subjects (max %d)" % MAX_SUBJECTS)
     return valid
+
+
+# ---------------------------------------------------------------------------
+# History ledger (M54): append-only jsonl, one line per cycle
+# ---------------------------------------------------------------------------
+
+def append_history(path, entry):
+    """Atomically append one JSON line (O_APPEND + fsync).
+
+    A single ``os.write`` of the whole line keeps concurrent or
+    crashed appends from interleaving half-lines; the supervisor
+    holds the cycle lock, so appends here are already serialized.
+    A write failure raises: a supervisor that cannot keep its
+    ledger must fail loud, not run unrecorded.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY)
+    try:
+        written = os.write(fd, line)
+        while written < len(line):  # short write: finish the line
+            written += os.write(fd, line[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_history(path):
+    """Ledger entries in order; missing file is empty, corrupt raises."""
+    if not os.path.exists(path):
+        return []
+    entries = []
+    with open(path, encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError as error:
+                raise ValueError(
+                    "history ledger line %d is not JSON: %s"
+                    % (number, error))
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    "history ledger line %d is not a JSON object"
+                    % number)
+            entries.append(entry)
+    return entries
+
+
+def summarize_history(entries):
+    """Aggregate readback over ledger entries (pure, no I/O)."""
+    cycles = [e for e in entries if e.get("kind") == "cycle"]
+    stops = [e for e in entries if e.get("kind") == "supervisor_stop"]
+    failed = [e for e in cycles if e.get("status") != "ok"]
+    by_stage = {}
+    for entry in failed:
+        stage = entry.get("failed_stage") or "unknown"
+        by_stage[stage] = by_stage.get(stage, 0) + 1
+    return {
+        "schema": SCHEMA_HISTORY_SUMMARY,
+        "entries": len(entries),
+        "cycles": len(cycles),
+        "cycles_ok": len(cycles) - len(failed),
+        "cycles_failed": len(failed),
+        "failures_by_stage": by_stage,
+        "max_consecutive_failures": max(
+            [e.get("consecutive_failures") or 0 for e in cycles]
+            or [0]),
+        "total_duration_s": round(sum(
+            e.get("duration_s") or 0.0 for e in cycles), 6),
+        "first_started_at": (cycles[0].get("started_at")
+                             if cycles else None),
+        "last_started_at": (cycles[-1].get("started_at")
+                            if cycles else None),
+        "last_status": cycles[-1].get("status") if cycles else None,
+        "last_stop_reason": (stops[-1].get("reason")
+                             if stops else None),
+        "supervisor_stops": len(stops),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +736,46 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
         release_lock(lock_path, token)
 
 
+def _loop_context(state_dir, cycle_kwargs):
+    """Shared per-loop setup for run_cycles / run_supervised."""
+    cycle_kwargs = dict(cycle_kwargs)
+    host_id = cycle_kwargs.get("host_id", "local-host")
+    return {
+        "subjects": _prepare(state_dir,
+                             cycle_kwargs.pop("subjects", None),
+                             host_id),
+        "drains_path": cycle_kwargs.pop("drains_path", None) or
+            os.path.join(state_dir, DRAINS_NAME),
+        "stage_timeout": clamp_stage_timeout(cycle_kwargs.pop(
+            "stage_timeout", DEFAULT_STAGE_TIMEOUT_S)),
+        "monotonic_fn": cycle_kwargs.pop("monotonic_fn", None)
+            or time.monotonic,
+        "sample_fn": cycle_kwargs.pop("sample_fn", None)
+            or host_sample.sample_host,
+        "pid_alive_fn": cycle_kwargs.pop("pid_alive_fn", None),
+        "host_id": host_id,
+        "kwargs": cycle_kwargs,
+    }
+
+
+def _execute_cycle(state_dir, ctx, cycle_now, index):
+    kwargs = ctx["kwargs"]
+    return _run_cycle_locked(
+        state_dir, ctx["subjects"], kwargs.get("policy"),
+        ctx["drains_path"], ctx["host_id"], kwargs.get("disk_path"),
+        kwargs.get("cpu_window", host_sample.DEFAULT_CPU_WINDOW_S),
+        kwargs.get("thresholds"), kwargs.get("sources"),
+        kwargs.get("max_subjects", inventory_mod.MAX_SUBJECTS),
+        ctx["stage_timeout"], cycle_now, ctx["monotonic_fn"],
+        ctx["sample_fn"], index)
+
+
+def _base_now(now, now_fn):
+    if now is not None:
+        return now
+    return now_fn() if now_fn else datetime.now(timezone.utc).timestamp()
+
+
 def run_cycles(state_dir, interval=0.0, max_cycles=1, sleep_fn=None,
                now=None, now_fn=None, **cycle_kwargs):
     """Run a bounded loop under one lock; returns the report list.
@@ -612,27 +783,17 @@ def run_cycles(state_dir, interval=0.0, max_cycles=1, sleep_fn=None,
     Stops at the first failed cycle (fail loud, never spin on a
     broken pipeline). ``now`` is the base epoch for cycle 0; later
     cycles advance by ``interval`` (replay/testing), otherwise each
-    cycle reads ``now_fn`` / the wall clock.
+    cycle reads ``now_fn`` / the wall clock. For failure-tolerant
+    continuous supervision use :func:`run_supervised` (``--loop``).
     """
-    host_id = cycle_kwargs.get("host_id", "local-host")
-    subjects = _prepare(state_dir, cycle_kwargs.pop("subjects", None),
-                        host_id)
-    drains_path = cycle_kwargs.pop("drains_path", None) or \
-        os.path.join(state_dir, DRAINS_NAME)
-    stage_timeout = clamp_stage_timeout(
-        cycle_kwargs.pop("stage_timeout", DEFAULT_STAGE_TIMEOUT_S))
-    monotonic_fn = cycle_kwargs.pop("monotonic_fn", None) \
-        or time.monotonic
-    sample_fn = cycle_kwargs.pop("sample_fn", None) \
-        or host_sample.sample_host
-    pid_alive_fn = cycle_kwargs.pop("pid_alive_fn", None)
+    ctx = _loop_context(state_dir, cycle_kwargs)
     interval = clamp_interval(interval)
     count = effective_cycle_count(interval, max_cycles)
     sleep_fn = sleep_fn or time.sleep
-    base_now = now if now is not None else (
-        now_fn() if now_fn else datetime.now(timezone.utc).timestamp())
+    base_now = _base_now(now, now_fn)
     lock_path = os.path.join(state_dir, LOCK_NAME)
-    token = acquire_lock(lock_path, now=base_now, pid_alive=pid_alive_fn)
+    token = acquire_lock(lock_path, now=base_now,
+                         pid_alive=ctx["pid_alive_fn"])
     reports = []
     try:
         for index in range(count):
@@ -644,22 +805,174 @@ def run_cycles(state_dir, interval=0.0, max_cycles=1, sleep_fn=None,
                 cycle_now = now_fn()
             else:
                 cycle_now = datetime.now(timezone.utc).timestamp()
-            report = _run_cycle_locked(
-                state_dir, subjects, cycle_kwargs.get("policy"),
-                drains_path, host_id, cycle_kwargs.get("disk_path"),
-                cycle_kwargs.get(
-                    "cpu_window", host_sample.DEFAULT_CPU_WINDOW_S),
-                cycle_kwargs.get("thresholds"),
-                cycle_kwargs.get("sources"),
-                cycle_kwargs.get("max_subjects",
-                                 inventory_mod.MAX_SUBJECTS),
-                stage_timeout, cycle_now, monotonic_fn, sample_fn, index)
+            report = _execute_cycle(state_dir, ctx, cycle_now, index)
             reports.append(report)
             if report["status"] != "ok":
                 break
         return reports
     finally:
         release_lock(lock_path, token)
+
+
+def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
+                   max_cycles=1, backoff_base=None, backoff_max=None,
+                   max_consecutive_failures=
+                   DEFAULT_MAX_CONSECUTIVE_FAILURES,
+                   history_path=None, stop_path=None,
+                   stop_requested_fn=None, sleep_fn=None, now=None,
+                   now_fn=None, **cycle_kwargs):
+    """Continuous bounded supervision under one lock (M54, #377).
+
+    Unlike :func:`run_cycles`, a failed cycle does not stop the
+    supervisor: it waits ``backoff_delay`` (capped exponential,
+    base defaults to ``interval``) and continues. Reaching
+    ``max_consecutive_failures`` consecutive failures stops
+    fail-closed. A stop file (default ``<state-dir>/stop``) or
+    ``stop_requested_fn()`` (signal flag) stops gracefully at the
+    next cycle boundary; the wait between cycles is interruptible
+    when the real sleep is used. Every cycle appends one history
+    ledger line and the run appends a final ``supervisor_stop``
+    record. Returns a summary dict with the cycle reports.
+    """
+    ctx = _loop_context(state_dir, cycle_kwargs)
+    interval = clamp_interval(interval)
+    count = effective_cycle_count(interval, max_cycles)
+    base = clamp_backoff(
+        interval if backoff_base is None else backoff_base,
+        interval if interval > 0 else 1.0)
+    cap = clamp_backoff(
+        DEFAULT_BACKOFF_MAX_S if backoff_max is None else backoff_max,
+        DEFAULT_BACKOFF_MAX_S)
+    cap = max(cap, base)
+    failure_limit = clamp_max_consecutive_failures(
+        max_consecutive_failures)
+    history_path = history_path or os.path.join(state_dir, HISTORY_NAME)
+    stop_path = stop_path or os.path.join(state_dir, STOP_NAME)
+    base_now = _base_now(now, now_fn)
+    lock_path = os.path.join(state_dir, LOCK_NAME)
+    token = acquire_lock(lock_path, now=base_now,
+                         pid_alive=ctx["pid_alive_fn"])
+
+    def stop_requested():
+        if stop_requested_fn is not None and stop_requested_fn():
+            return True
+        return os.path.exists(stop_path)
+
+    def wait(seconds):
+        if seconds <= 0:
+            return
+        if sleep_fn is not None:
+            sleep_fn(seconds)
+            return
+        deadline = time.monotonic() + seconds
+        while not stop_requested():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 0.2))
+
+    reports = []
+    consecutive = 0
+    worst_consecutive = 0
+    stop_reason = "completed"
+    virtual_now = base_now
+    try:
+        for index in range(count):
+            if stop_requested():
+                stop_reason = "stop_requested"
+                break
+            if now is not None:
+                cycle_now = virtual_now
+            elif now_fn:
+                cycle_now = now_fn()
+            else:
+                cycle_now = datetime.now(timezone.utc).timestamp()
+            try:
+                report = _execute_cycle(state_dir, ctx, cycle_now,
+                                        index)
+            except (KeyboardInterrupt, SystemExit):
+                append_history(history_path, {
+                    "schema": SCHEMA_HISTORY,
+                    "kind": "supervisor_stop",
+                    "reason": "interrupted",
+                    "cycles_run": len(reports),
+                    "consecutive_failures": consecutive,
+                    "at": cycle_now,
+                })
+                raise
+            reports.append(report)
+            if report["status"] == "ok":
+                consecutive = 0
+            else:
+                consecutive += 1
+                worst_consecutive = max(worst_consecutive, consecutive)
+            last = index == count - 1
+            limit_hit = consecutive >= failure_limit
+            if last or limit_hit:
+                next_wait = None
+            elif report["status"] == "ok":
+                next_wait = interval
+            else:
+                next_wait = backoff_delay(consecutive, base, cap)
+            append_history(history_path, {
+                "schema": SCHEMA_HISTORY,
+                "kind": "cycle",
+                "cycle_index": index,
+                "started_at": report["started_at"],
+                "finished_at": report.get("finished_at"),
+                "status": report["status"],
+                "duration_s": report.get("duration_s"),
+                "failed_stage": report.get("failed_stage"),
+                "error": report.get("error"),
+                "decision_counts": report.get("decision_counts"),
+                "consecutive_failures": consecutive,
+                "next_wait_s": next_wait,
+            })
+            if limit_hit:
+                stop_reason = "max_consecutive_failures"
+                break
+            if last:
+                break
+            wait(next_wait)
+            virtual_now = cycle_now + next_wait
+        append_history(history_path, {
+            "schema": SCHEMA_HISTORY,
+            "kind": "supervisor_stop",
+            "reason": stop_reason,
+            "cycles_run": len(reports),
+            "cycles_ok": sum(1 for r in reports
+                             if r["status"] == "ok"),
+            "cycles_failed": sum(1 for r in reports
+                                 if r["status"] != "ok"),
+            "consecutive_failures": consecutive,
+            "max_consecutive_failures": worst_consecutive,
+            "at": (reports[-1].get("finished_at") if reports
+                   else base_now),
+        })
+    finally:
+        release_lock(lock_path, token)
+    if stop_reason == "stop_requested":
+        status = "stopped"
+    elif stop_reason == "max_consecutive_failures" or consecutive:
+        status = "failed"
+    else:
+        status = "ok"
+    return {
+        "schema": SCHEMA_SUPERVISE,
+        "status": status,
+        "stop_reason": stop_reason,
+        "cycles_run": len(reports),
+        "cycles_ok": sum(1 for r in reports if r["status"] == "ok"),
+        "cycles_failed": sum(1 for r in reports
+                             if r["status"] != "ok"),
+        "consecutive_failures": consecutive,
+        "max_consecutive_failures": worst_consecutive,
+        "failure_limit": failure_limit,
+        "interval_s": interval,
+        "backoff_base_s": base,
+        "backoff_max_s": cap,
+        "cycles": reports,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -684,11 +997,13 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
          monotonic_fn=None, pid_alive_fn=None):
     parser = argparse.ArgumentParser(
         prog="guardian_cycle",
-        description="Guardian single-cycle pipeline (M53): sample -> "
-                    "inventory -> observe -> admission, bounded, "
-                    "lock-guarded, atomic, fail-closed. Exit 0 ok "
-                    "(pause_new is a valid outcome), 1 stage failure, "
-                    "2 usage/config error, 4 lock held.")
+        description="Guardian cycle pipeline + supervision "
+                    "(M53/M54): sample -> inventory -> observe -> "
+                    "admission, bounded, lock-guarded, atomic, "
+                    "fail-closed. --loop supervises continuously "
+                    "with backoff + history ledger. Exit 0 ok or "
+                    "graceful stop (pause_new is a valid outcome), "
+                    "1 failure, 2 usage/config error, 4 lock held.")
     parser.add_argument("--state-dir", required=True,
                         help="state directory holding snapshot.json, "
                              "inventory.json, observations.json, "
@@ -719,6 +1034,32 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
     parser.add_argument("--max-cycles", type=int,
                         help="cycle cap for the bounded loop "
                              "(clamped 1..1000, span capped at 86400s)")
+    parser.add_argument("--loop", action="store_true",
+                        help="supervised continuous mode (M54): "
+                             "requires --max-cycles; a failed cycle "
+                             "backs off and continues instead of "
+                             "stopping; writes history.jsonl")
+    parser.add_argument("--backoff-base", type=float,
+                        help="first failure wait seconds, doubling "
+                             "per consecutive failure (default: "
+                             "--interval, clamped 0..3600)")
+    parser.add_argument("--backoff-max", type=float,
+                        help="backoff cap seconds (default 300, "
+                             "clamped 0..3600)")
+    parser.add_argument("--max-consecutive-failures", type=int,
+                        default=DEFAULT_MAX_CONSECUTIVE_FAILURES,
+                        help="stop fail-closed after this many "
+                             "consecutive failed cycles (default 3)")
+    parser.add_argument("--history-file",
+                        help="history ledger path (default "
+                             "<state-dir>/history.jsonl)")
+    parser.add_argument("--stop-file",
+                        help="graceful-stop file (default "
+                             "<state-dir>/stop); checked at cycle "
+                             "boundaries, never auto-cleared")
+    parser.add_argument("--history-summary", action="store_true",
+                        help="print the history ledger summary and "
+                             "exit (read-only, runs no cycle)")
     parser.add_argument("--stage-timeout", type=float,
                         default=DEFAULT_STAGE_TIMEOUT_S,
                         help="per-stage timeout seconds (clamped, "
@@ -753,9 +1094,21 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                              "JSON file")
     args = parser.parse_args(argv)
 
+    if args.history_summary:
+        history_path = args.history_file or os.path.join(
+            args.state_dir, HISTORY_NAME)
+        try:
+            summary = summarize_history(read_history(history_path))
+        except (OSError, ValueError) as error:
+            print("guardian_cycle: %s" % error, file=sys.stderr)
+            return 2
+        print(json.dumps(summary, sort_keys=True))
+        return 0
+
     try:
         interval, count = validate_loop(args.once, args.interval,
-                                        args.max_cycles)
+                                        args.max_cycles,
+                                        loop=args.loop)
         subjects = validate_subjects(args.subject)
     except ValueError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
@@ -781,18 +1134,58 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
     if args.crit_pct:
         thresholds["resource_crit_pct"] = args.crit_pct
 
+    common = dict(
+        sleep_fn=sleep_fn, now=args.now, now_fn=now_fn,
+        subjects=subjects, policy=policy, drains_path=args.drains,
+        host_id=args.host_id, disk_path=args.disk_path,
+        cpu_window=args.cpu_window, thresholds=thresholds,
+        sources=_sources_from_args(args),
+        max_subjects=args.max_subjects,
+        stage_timeout=args.stage_timeout,
+        monotonic_fn=monotonic_fn, sample_fn=sample_fn,
+        pid_alive_fn=pid_alive_fn)
     try:
-        reports = run_cycles(
-            args.state_dir, interval=interval, max_cycles=count,
-            sleep_fn=sleep_fn, now=args.now, now_fn=now_fn,
-            subjects=subjects, policy=policy, drains_path=args.drains,
-            host_id=args.host_id, disk_path=args.disk_path,
-            cpu_window=args.cpu_window, thresholds=thresholds,
-            sources=_sources_from_args(args),
-            max_subjects=args.max_subjects,
-            stage_timeout=args.stage_timeout,
-            monotonic_fn=monotonic_fn, sample_fn=sample_fn,
-            pid_alive_fn=pid_alive_fn)
+        if args.loop:
+            stop_flag = {"requested": False}
+
+            def _request_stop(signum, frame):
+                stop_flag["requested"] = True
+
+            previous = {}
+            for name in ("SIGINT", "SIGTERM"):
+                signum = getattr(signal, name, None)
+                if signum is None:
+                    continue
+                try:
+                    previous[signum] = signal.signal(signum,
+                                                      _request_stop)
+                except (ValueError, OSError):
+                    pass  # not main thread / unsupported: stop file
+            try:
+                result = run_supervised(
+                    args.state_dir, interval=interval, max_cycles=count,
+                    backoff_base=args.backoff_base,
+                    backoff_max=args.backoff_max,
+                    max_consecutive_failures=
+                    args.max_consecutive_failures,
+                    history_path=args.history_file,
+                    stop_path=args.stop_file,
+                    stop_requested_fn=lambda: stop_flag["requested"],
+                    **common)
+            finally:
+                for signum, handler in previous.items():
+                    try:
+                        signal.signal(signum, handler)
+                    except (ValueError, OSError):
+                        pass
+            history_path = args.history_file or os.path.join(
+                args.state_dir, HISTORY_NAME)
+            result["history_summary"] = summarize_history(
+                read_history(history_path))
+            print(json.dumps(result, sort_keys=True))
+            return 0 if result["status"] in ("ok", "stopped") else 1
+        reports = run_cycles(args.state_dir, interval=interval,
+                             max_cycles=count, **common)
     except LockHeldError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
         return 4
