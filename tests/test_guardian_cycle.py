@@ -1,4 +1,4 @@
-"""M53 slice 1 tests: guardian single-cycle pipeline (#372/#373).
+"""M53/M54 tests: guardian cycle pipeline + supervision (#372/#377).
 
 Fake sampler + fake clocks throughout: no assertion depends on real
 host values. The one CLI smoke test runs the real sampler but only
@@ -360,6 +360,231 @@ class CliTests(CycleTestBase):
         keys = ["%s:%s" % (s["kind"], s["id"])
                 for s in snapshot["subjects"]]
         self.assertIn("resource:local-host", keys)
+
+
+class SuperviseTests(CycleTestBase):
+    """M54 (#377/#378): --loop continuous supervision."""
+
+    def history(self):
+        path = os.path.join(self.state, "history.jsonl")
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
+    def supervise(self, sample_fn=None, sleeps=None, **kwargs):
+        kwargs.setdefault("interval", 10.0)
+        kwargs.setdefault("max_cycles", 3)
+        kwargs.setdefault("now", NOW)
+        kwargs.setdefault("policy", POLICY)
+        kwargs.setdefault("host_id", "host-a")
+        return gc.run_supervised(
+            self.state, sample_fn=sample_fn or fake_sample(),
+            sleep_fn=(sleeps.append if sleeps is not None
+                      else lambda s: None), **kwargs)
+
+    def test_loop_requires_max_cycles_and_conflicts_once(self):
+        with self.assertRaises(ValueError):
+            gc.validate_loop(False, 10.0, None, loop=True)
+        with self.assertRaises(ValueError):
+            gc.validate_loop(True, 10.0, 3, loop=True)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = gc.main(["--state-dir", self.state, "--loop",
+                            "--interval", "10"],
+                           sample_fn=fake_sample())
+        self.assertEqual(code, 2)
+        self.assertIn("--max-cycles", stderr.getvalue())
+
+    def test_failure_backs_off_and_recovers(self):
+        calls = []
+
+        def flaky(**kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("injected sampler failure")
+            return fake_sample()(**kwargs)
+
+        sleeps = []
+        result = self.supervise(sample_fn=flaky, sleeps=sleeps,
+                                backoff_base=2.0, backoff_max=100.0)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["stop_reason"], "completed")
+        self.assertEqual([r["status"] for r in result["cycles"]],
+                         ["ok", "failed", "ok"])
+        # ok cycle waits interval; failed cycle waits backoff base.
+        self.assertEqual(sleeps, [10.0, 2.0])
+        entries = self.history()
+        cycles = [e for e in entries if e["kind"] == "cycle"]
+        self.assertEqual([e["status"] for e in cycles],
+                         ["ok", "failed", "ok"])
+        self.assertEqual(cycles[1]["failed_stage"], "sample")
+        self.assertIn("injected sampler failure", cycles[1]["error"])
+        self.assertEqual(cycles[1]["consecutive_failures"], 1)
+        self.assertEqual(cycles[1]["next_wait_s"], 2.0)
+        self.assertEqual(cycles[2]["consecutive_failures"], 0)
+        self.assertEqual([e["started_at"] for e in cycles],
+                         [NOW, NOW + 10.0, NOW + 12.0])
+        self.assertTrue(all(e["duration_s"] is not None
+                            for e in cycles))
+        stop = entries[-1]
+        self.assertEqual(stop["kind"], "supervisor_stop")
+        self.assertEqual(stop["reason"], "completed")
+        self.assertEqual((stop["cycles_ok"], stop["cycles_failed"]),
+                         (2, 1))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "cycle.lock")))
+
+    def test_backoff_doubles_and_caps(self):
+        self.assertEqual(gc.backoff_delay(1, 2.0, 5.0), 2.0)
+        self.assertEqual(gc.backoff_delay(2, 2.0, 5.0), 4.0)
+        self.assertEqual(gc.backoff_delay(3, 2.0, 5.0), 5.0)
+        self.assertEqual(gc.backoff_delay(99, 2.0, 5.0), 5.0)
+
+    def test_consecutive_failure_limit_fails_closed(self):
+        def boom(**kwargs):
+            raise RuntimeError("always broken")
+
+        sleeps = []
+        result = self.supervise(sample_fn=boom, sleeps=sleeps,
+                                max_cycles=10, backoff_base=1.0,
+                                backoff_max=3.0,
+                                max_consecutive_failures=3)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["stop_reason"],
+                         "max_consecutive_failures")
+        self.assertEqual(result["cycles_run"], 3)
+        self.assertEqual(sleeps, [1.0, 2.0])
+        entries = self.history()
+        self.assertEqual(entries[-1]["reason"],
+                         "max_consecutive_failures")
+        self.assertEqual(entries[-1]["max_consecutive_failures"], 3)
+        # Fail-closed: no snapshot was ever persisted.
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "snapshot.json")))
+
+    def test_stop_file_graceful_at_cycle_boundary(self):
+        os.makedirs(self.state)
+        stop = os.path.join(self.state, "stop")
+
+        def create_stop(seconds):
+            with open(stop, "w", encoding="utf-8") as fh:
+                fh.write("stop\n")
+
+        result = gc.run_supervised(
+            self.state, interval=10.0, max_cycles=5, now=NOW,
+            policy=POLICY, host_id="host-a",
+            sample_fn=fake_sample(), sleep_fn=create_stop)
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["stop_reason"], "stop_requested")
+        self.assertEqual(result["cycles_run"], 1)
+        self.assertEqual(self.history()[-1]["reason"],
+                         "stop_requested")
+        # Current cycle finished cleanly; lock released; stop file
+        # left for the operator (never auto-cleared).
+        self.assertEqual(self.read("snapshot.json")["generated_at"],
+                         NOW)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "cycle.lock")))
+        self.assertTrue(os.path.exists(stop))
+
+    def test_preexisting_stop_file_runs_zero_cycles(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "stop"), "w") as fh:
+            fh.write("stop\n")
+        result = self.supervise()
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["cycles_run"], 0)
+        self.assertEqual(self.history()[-1]["reason"],
+                         "stop_requested")
+
+    def test_signal_flag_stops_gracefully(self):
+        flag = {"stop": False}
+
+        def arm(seconds):
+            flag["stop"] = True
+
+        result = gc.run_supervised(
+            self.state, interval=10.0, max_cycles=5, now=NOW,
+            policy=POLICY, host_id="host-a",
+            sample_fn=fake_sample(), sleep_fn=arm,
+            stop_requested_fn=lambda: flag["stop"])
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["cycles_run"], 1)
+
+    def test_supervisor_lock_refuses_overlap(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "cycle.lock"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "started_at": NOW,
+                       "token": "holder"}, fh)
+        with self.assertRaises(gc.LockHeldError):
+            self.supervise()
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, "history.jsonl")))
+
+    def test_history_summary_readback_and_cli(self):
+        calls = []
+
+        def flaky(**kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("first cycle boom")
+            return fake_sample()(**kwargs)
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = gc.main(
+                ["--state-dir", self.state, "--loop",
+                 "--interval", "10", "--max-cycles", "2",
+                 "--backoff-base", "1", "--now", str(NOW),
+                 "--host-id", "host-a"],
+                sample_fn=flaky, sleep_fn=lambda s: None)
+        self.assertEqual(code, 0)  # recovered, ends ok
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["schema"], "guardian-supervise/1")
+        self.assertEqual(payload["cycles_failed"], 1)
+        summary = payload["history_summary"]
+        self.assertEqual(summary["cycles"], 2)
+        self.assertEqual(summary["cycles_ok"], 1)
+        self.assertEqual(summary["cycles_failed"], 1)
+        self.assertEqual(summary["failures_by_stage"], {"sample": 1})
+        self.assertEqual(summary["last_stop_reason"], "completed")
+        # Read-only summary CLI agrees and runs no cycle.
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = gc.main(["--state-dir", self.state,
+                            "--history-summary"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue()), summary)
+        self.assertEqual(len(self.history()), 3)
+
+    def test_corrupt_history_summary_exit_2(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "history.jsonl"), "w") as fh:
+            fh.write("{not json\n")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = gc.main(["--state-dir", self.state,
+                            "--history-summary"])
+        self.assertEqual(code, 2)
+        self.assertIn("line 1", stderr.getvalue())
+
+    def test_cli_loop_failure_limit_exit_1(self):
+        def boom(**kwargs):
+            raise RuntimeError("nope")
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = gc.main(
+                ["--state-dir", self.state, "--loop",
+                 "--interval", "1", "--max-cycles", "5",
+                 "--max-consecutive-failures", "2",
+                 "--now", str(NOW)],
+                sample_fn=boom, sleep_fn=lambda s: None)
+        self.assertEqual(code, 1)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["stop_reason"],
+                         "max_consecutive_failures")
+        self.assertEqual(payload["cycles_run"], 2)
 
 
 if __name__ == "__main__":

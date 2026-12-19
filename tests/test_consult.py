@@ -55,11 +55,15 @@ with open(os.path.join(log_dir, backend + ".json"), "w") as stream:
     started = time.clock_gettime(time.CLOCK_MONOTONIC) if hasattr(time, "clock_gettime") else time.time()
     json.dump({"argv": argv, "cwd": os.getcwd(), "started": started}, stream)
 if os.environ.get("FAKE_CONSULT_BARRIER"):
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 30
     while not all(os.path.isfile(os.path.join(log_dir, name + ".json")) for name in ("agy", "pi")):
         if time.monotonic() >= deadline:
             sys.exit(9)
         time.sleep(0.01)
+    # Deterministic overlap proof: this marker is only written after
+    # BOTH executors have started while this one was still alive.
+    with open(os.path.join(log_dir, backend + ".released"), "w") as stream:
+        stream.write("released")
 if os.environ.get("FAKE_CONSULT_TIMEOUT_BACKEND") == backend:
     time.sleep(30)
 if os.environ.get("FAKE_CONSULT_SLEEP_SECONDS"):
@@ -248,13 +252,24 @@ class ConsultTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.repo), [".git"])
 
     def test_executors_run_in_parallel(self):
+        # Deterministic synchronization proof, no wall-clock
+        # threshold: each fake executor blocks at a barrier until
+        # BOTH have started, then writes a .released marker. If
+        # execution were serial, the first executor would sit at
+        # the barrier until its deadline and exit invalid, and no
+        # marker pair could exist. (The old elapsed < 3.0s assert
+        # flaked on loaded windows CI at 3.328s despite genuine
+        # parallelism; barrier markers prove overlap directly.)
         os.environ["FAKE_CONSULT_BARRIER"] = "1"
-        start = time.monotonic()
         code, result = self.run_consult(["agy", "pi"], deadline=0.25)
-        elapsed = time.monotonic() - start
         self.assertEqual(code, 0)
-        self.assertLess(elapsed, 3.0)
         self.assertTrue(all(row["valid"] for row in result["answers"]))
+        for backend in ("agy", "pi"):
+            self.assertTrue(os.path.isfile(
+                os.path.join(self.logs, backend + ".json")), backend)
+            self.assertTrue(os.path.isfile(
+                os.path.join(self.logs, backend + ".released")),
+                backend)
 
     def test_total_concurrency_cap_serializes_admission(self):
         os.environ["FAKE_CONSULT_SLEEP_SECONDS"] = "0.6"
