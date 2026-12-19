@@ -29,8 +29,10 @@ xs = _load.load()
 STUB = pathlib.Path(_load.HERE) / "fixtures" / "fake_fleet_openswarm.py"
 
 
-def snapshot(state, generated_at=1000.0, subject="lane:lane-1", drains=None):
+def snapshot(state, generated_at=None, subject="lane:lane-1", drains=None):
     kind, _, subject_id = subject.partition(":")
+    if generated_at is None:
+        generated_at = time.time()
     return {
         "schema": "guardian-observe/1",
         "generated_at": generated_at,

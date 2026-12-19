@@ -26,7 +26,23 @@ Safety semantics (parent #215, epic #321):
 - Decisions only gate *new* assignments. Nothing here kills,
   reschedules, or otherwise touches in-flight or uncertain work.
 - Re-deciding the same snapshot (same ``generated_at``) for the same
-  subject is idempotent: counters and budget are not double-counted.
+  subject is idempotent while the snapshot is fresh: counters and
+  budget are not double-counted.
+- Snapshot freshness (M52, #366/#367): evidence expires. A snapshot
+  older than ``max_snapshot_age_seconds`` (default 300, matching
+  observe's ``stale_after_seconds``), with a missing/unparseable
+  ``generated_at``, or stamped further into the future than
+  ``max_clock_skew_seconds`` (default 60) never allows new work: the
+  effective state degrades to ``stale`` (original ``snapshot_state``
+  and ``underlying_state`` preserved for audit) and the decision is
+  ``pause_new`` immediately, regardless of soft-state policy or the
+  transition budget. Crossing the age limit re-decides instead of
+  replaying a cached allow; repeating the same expired snapshot is
+  bounded (one transition, no counter growth). A fresh snapshot
+  recovers through the usual ``good_threshold`` + cooldown. The gate
+  is disabled only explicitly, with ``max_snapshot_age_seconds`` set
+  to ``0`` or ``null`` in policy; disabling never bypasses the hard
+  ``down``/``drained`` pause or a manual drain.
 
 Stdlib only, opt-in, bounded input, no network, no LLM. No existing
 subcommand signature, CLI name, bin path, ``OPENSWARM_*`` variable or
@@ -35,6 +51,7 @@ SKILL contract changes.
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -61,7 +78,16 @@ DEFAULT_POLICY = {
     # Max pause/allow transitions per subject per budget window.
     "budget_max_transitions": 6,
     "budget_window_seconds": 3600,
+    # Max snapshot age before evidence is stale (M52). Default matches
+    # guardian_observe's stale_after_seconds. 0 or null disables the
+    # freshness gate explicitly; hard states still pause.
+    "max_snapshot_age_seconds": 300,
+    # Tolerated future clock skew for generated_at (M52).
+    "max_clock_skew_seconds": 60,
 }
+
+MAX_SNAPSHOT_AGE_BOUND = 86400 * 7
+MAX_CLOCK_SKEW_BOUND = 3600
 
 
 def _num(value):
@@ -89,7 +115,59 @@ def merge_policy(policy=None):
             value = _num(policy.get(key))
             if value is not None and 0 <= value <= 86400 * 7:
                 merged[key] = value
+        if "max_snapshot_age_seconds" in policy:
+            raw = policy.get("max_snapshot_age_seconds")
+            value = _num(raw)
+            if raw is None or value == 0:
+                merged["max_snapshot_age_seconds"] = None  # disabled
+            elif value is not None and value > 0 and math.isfinite(value):
+                merged["max_snapshot_age_seconds"] = min(
+                    max(value, 1), MAX_SNAPSHOT_AGE_BOUND)
+            # Illegal (negative/non-numeric/bool/non-finite) keeps the
+            # default: a typo must never widen or disable the gate.
+        if "max_clock_skew_seconds" in policy:
+            value = _num(policy.get("max_clock_skew_seconds"))
+            if value is not None and math.isfinite(value):
+                merged["max_clock_skew_seconds"] = min(
+                    max(value, 0), MAX_CLOCK_SKEW_BOUND)
     return merged
+
+
+def _parse_generated_at(value):
+    """Epoch seconds from a snapshot stamp, or None if unparseable."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
+    return None
+
+
+def _freshness(snapshot, pol, now):
+    """(status, age_seconds) for a snapshot under the freshness gate.
+
+    status is one of fresh/stale/missing/invalid/future/disabled.
+    Age is None when generated_at is missing or unparseable.
+    """
+    raw = snapshot.get("generated_at") if isinstance(snapshot, dict) else None
+    parsed = _parse_generated_at(raw)
+    age = None if parsed is None else now - parsed
+    if pol["max_snapshot_age_seconds"] is None:
+        return "disabled", age
+    if raw is None:
+        return "missing", None
+    if parsed is None:
+        return "invalid", None
+    if age < -pol["max_clock_skew_seconds"]:
+        return "future", age
+    if age > pol["max_snapshot_age_seconds"]:
+        return "stale", age
+    return "fresh", age
 
 
 def _subject_entry(snapshot, subject):
@@ -144,14 +222,29 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
             subjects[subject] = entry
 
     generated_at = snapshot.get("generated_at") if isinstance(snapshot, dict) else None
-    # Idempotency: same snapshot re-decided returns the stored decision
-    # without recounting hysteresis or budget.
-    if (generated_at is not None
-            and entry.get("last_snapshot_at") == generated_at
-            and isinstance(entry.get("last_decision"), dict)):
-        return entry["last_decision"], state
-
+    freshness, snapshot_age = _freshness(snapshot, pol, now)
+    fresh_enough = freshness in ("fresh", "disabled")
     snap_entry, snap_state = _subject_entry(snapshot, subject)
+    # Idempotency: same snapshot re-decided returns the stored decision
+    # without recounting hysteresis or budget -- but only while the
+    # snapshot is still fresh (or the gate is disabled), or when the
+    # stored decision already paused for this same expired snapshot
+    # under the same limits (bounded repeat, no transition storm).
+    # Crossing the age limit after a cached allow must re-decide.
+    last = entry.get("last_decision")
+    if entry.get("last_snapshot_at") == generated_at \
+            and isinstance(last, dict):
+        if (fresh_enough and generated_at is not None
+                and last.get("snapshot_freshness") in ("fresh", "disabled")):
+            return last, state
+        if (not fresh_enough
+                and last.get("decision") == "pause_new"
+                and last.get("snapshot_freshness") == freshness
+                and last.get("snapshot_state") == snap_state
+                and last.get("max_snapshot_age_seconds")
+                == pol["max_snapshot_age_seconds"]):
+            return last, state
+
     reasons = []
     if snap_entry is None:
         reasons.append("subject not in snapshot; treated as %s" % snap_state)
@@ -159,12 +252,37 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
         reasons.extend(str(r)[:200] for r in snap_entry["reasons"][:5])
 
     hard = snap_state in HARD_PAUSE_STATES
-    soft_bad = snap_state in pol["pause_states"]
-    good = snap_state == "ok" or (snap_state in SOFT_STATES and not soft_bad)
-    if snap_state in SOFT_STATES and not soft_bad:
+    # Expired/unverifiable evidence fails closed: effective state is
+    # stale and pauses immediately, whatever the soft-state policy
+    # says. Hard states keep their own effective state.
+    freshness_pause = not fresh_enough
+    effective_state = snap_state if hard or fresh_enough else "stale"
+    if freshness_pause:
+        if freshness == "stale":
+            reasons.append(
+                "snapshot_stale: age %.0fs exceeds max_snapshot_age_seconds "
+                "%.0f; effective state stale (snapshot_state %s preserved)"
+                % (snapshot_age, pol["max_snapshot_age_seconds"], snap_state))
+        elif freshness == "future":
+            reasons.append(
+                "snapshot_future: generated_at %.0fs ahead exceeds clock "
+                "skew tolerance %.0fs; effective state stale "
+                "(snapshot_state %s preserved)"
+                % (-snapshot_age, pol["max_clock_skew_seconds"], snap_state))
+        else:
+            reasons.append(
+                "snapshot_%s: generated_at %s; effective state stale "
+                "(snapshot_state %s preserved)"
+                % (freshness,
+                   "missing" if freshness == "missing" else "unparseable",
+                   snap_state))
+    soft_bad = effective_state in pol["pause_states"] and not freshness_pause
+    good = fresh_enough and (
+        snap_state == "ok" or (snap_state in SOFT_STATES and not soft_bad))
+    if fresh_enough and snap_state in SOFT_STATES and not soft_bad:
         reasons.append("state %s allowed by policy (warning)" % snap_state)
 
-    if hard or soft_bad:
+    if hard or soft_bad or freshness_pause:
         entry["consecutive_bad"] = int(entry.get("consecutive_bad") or 0) + 1
         entry["consecutive_good"] = 0
     elif good:
@@ -176,6 +294,10 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
     if hard:
         desired = "pause_new"
         reasons.append("state %s pauses new assignments immediately" % snap_state)
+    elif freshness_pause:
+        desired = "pause_new"
+        reasons.append("expired snapshot evidence pauses new assignments "
+                       "immediately (fail-closed)")
     elif soft_bad and entry["consecutive_bad"] >= pol["bad_threshold"]:
         desired = "pause_new"
         reasons.append("state %s for %d consecutive snapshots (threshold %d)"
@@ -197,15 +319,17 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
             reasons.append("recovered: %d good snapshots, cooldown elapsed"
                            % entry["consecutive_good"])
 
-    # Action budget: cap transitions per window. Entering a hard pause
-    # always overrides; any other transition over budget is held.
+    # Action budget: cap transitions per window. Entering a hard or
+    # freshness (fail-closed) pause always overrides; any other
+    # transition over budget is held.
     transitions = [t for t in (entry.get("transitions") or [])
                    if isinstance(t, (int, float))
                    and now - t < pol["budget_window_seconds"]]
     entry["transitions"] = transitions
     if desired != current:
         over_budget = len(transitions) >= pol["budget_max_transitions"]
-        if over_budget and not (desired == "pause_new" and hard):
+        if over_budget and not (desired == "pause_new"
+                                and (hard or freshness_pause)):
             reasons.append("action budget exhausted (%d transitions/%ds); "
                            "holding %s" % (len(transitions),
                                            pol["budget_window_seconds"],
@@ -224,8 +348,12 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
         "subject": subject,
         "decision": desired,
         "snapshot_state": snap_state,
+        "effective_state": effective_state,
         "underlying_state": (snap_entry or {}).get("underlying_state"),
         "snapshot_generated_at": generated_at,
+        "snapshot_freshness": freshness,
+        "snapshot_age_seconds": snapshot_age,
+        "max_snapshot_age_seconds": pol["max_snapshot_age_seconds"],
         "decided_at": now,
         "consecutive_bad": entry["consecutive_bad"],
         "consecutive_good": entry["consecutive_good"],
