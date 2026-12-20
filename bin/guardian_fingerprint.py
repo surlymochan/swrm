@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Guardian stage 14: failure fingerprint registry (M55, #382/#383).
+"""Guardian stage 14: failure fingerprint registry + one-shot
+ diagnosis hook (M55, #382/#383/#384).
 
 The guardian re-decides the same failure every poll cycle. Without a
 durable fingerprint registry, any downstream alerting or (optional,
@@ -46,6 +47,30 @@ failure is registered once per episode:
   nothing here clears a manual drain, kills in-flight work, or
   changes an admission decision.
 
+Diagnosis hook (slice 2, #384): an optional hook configured as an
+argv list (``--diagnosis-hook-json '["prog", "arg"]'``) runs **at
+most once per episode** -- when an unresolved entry's diagnosis is
+still ``pending`` and the entry is seen in a scan (a brand-new
+episode, or a pending entry registered before the hook was
+configured). It never re-fires for the same episode, including
+after hook failure/timeout; a resolved fingerprint that reappears
+is a new episode and may fire once again. Without a configured
+hook, pending entries are marked ``skipped`` (terminal for that
+episode) and nothing executes: default zero behaviour change.
+The hook runs as an argv array, never a shell, with
+``{fingerprint}``/``{subject}``/``{episode}`` placeholders substituted
+inside single argv elements, a bounded timeout, and the fingerprint
+context as JSON on stdin. Only a sha256 digest of the truncated
+output is stored (``diagnosis``: status done/failed/timeout/skipped,
+ran_at, exit_code, digest); hook output itself is never persisted.
+Hook failure/timeout is recorded and never affects registry
+persistence or the scan exit code. At-most-once across crashes:
+candidate entries are first persisted with ``diagnosis.status =
+running``, so a crash mid-hook leaves a terminal ``running`` record
+that is never re-fired, rather than a duplicate diagnosis. At most
+MAX_HOOK_RUNS_PER_SCAN hooks run per scan; excess candidates stay
+``pending`` for the next scan.
+
 Exit codes: 0 scan completed (pause_new entries are a valid
 outcome), 2 usage error / unreadable or corrupt decisions or
 registry file.
@@ -61,6 +86,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -73,6 +99,12 @@ MAX_SUBJECT_LEN = 200
 MAX_STATE_LEN = 50
 MAX_REASON_LEN = 500
 FINGERPRINT_LEN = 16
+MAX_HOOK_RUNS_PER_SCAN = 20
+DEFAULT_HOOK_TIMEOUT_S = 60.0
+MAX_HOOK_TIMEOUT_S = 3600.0
+HOOK_OUTPUT_LIMIT_BYTES = 8192
+_PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
+_ALLOWED_PLACEHOLDERS = ("fingerprint", "subject", "episode")
 
 _DIGITS = re.compile(r"\d+(?:\.\d+)?")
 _WHITESPACE = re.compile(r"\s+")
@@ -215,12 +247,112 @@ def atomic_write_json(path, payload):
         raise
 
 
-def scan(payload, registry, now=None):
+def validate_hook_argv(hook_argv):
+    """Validated argv list or raise ValueError (config error)."""
+    if hook_argv is None:
+        return None
+    if not isinstance(hook_argv, list) or not hook_argv or any(
+            not isinstance(part, str) or not part
+            for part in hook_argv):
+        raise ValueError(
+            "diagnosis hook argv must be a non-empty list of "
+            "non-empty strings")
+    for part in hook_argv:
+        for name in _PLACEHOLDER.findall(part):
+            if name not in _ALLOWED_PLACEHOLDERS:
+                raise ValueError(
+                    "diagnosis hook placeholder {%s} is not one of %s"
+                    % (name, list(_ALLOWED_PLACEHOLDERS)))
+    return list(hook_argv)
+
+
+def clamp_hook_timeout(value):
+    if value is None:
+        return DEFAULT_HOOK_TIMEOUT_S
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value <= 0 \
+            or value > MAX_HOOK_TIMEOUT_S:
+        raise ValueError(
+            "diagnosis hook timeout must be a number in (0, %g]"
+            % MAX_HOOK_TIMEOUT_S)
+    return float(value)
+
+
+def _run_hook(hook_argv, entry, timeout, now, runner=None):
+    """Run the diagnosis hook once for ``entry``; return diagnosis.
+
+    Never raises for hook failure/timeout/spawn error: those are
+    recorded states, not scan failures. Only a digest of the
+    truncated combined output is kept.
+    """
+    context = {
+        "fingerprint": entry["fingerprint"],
+        "subject": entry["subject"],
+        "state": entry["state"],
+        "reason": entry["reason"],
+        "episode": entry["episode"],
+        "first_seen": entry["first_seen"],
+        "seen_count": entry["seen_count"],
+    }
+    values = {"fingerprint": entry["fingerprint"],
+              "subject": entry["subject"],
+              "episode": str(entry["episode"])}
+    argv = [_PLACEHOLDER.sub(lambda m: values[m.group(1)], part)
+            for part in hook_argv]
+    diagnosis = {"status": "failed", "ran_at": now,
+                 "exit_code": None, "digest": None}
+    try:
+        if runner is not None:
+            proc = runner(argv, context, timeout)
+            returncode = proc["returncode"]
+            output = proc.get("output") or b""
+            if isinstance(output, str):
+                output = output.encode("utf-8", "replace")
+        else:
+            proc = subprocess.run(
+                argv, shell=False, timeout=timeout,
+                input=json.dumps(context, sort_keys=True).encode(
+                    "utf-8"),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            returncode = proc.returncode
+            output = (proc.stdout or b"") + (proc.stderr or b"")
+    except subprocess.TimeoutExpired as error:
+        output = (error.stdout or b"") + (error.stderr or b"")
+        if isinstance(output, str):
+            output = output.encode("utf-8", "replace")
+        diagnosis["status"] = "timeout"
+        diagnosis["digest"] = hashlib.sha256(
+            output[:HOOK_OUTPUT_LIMIT_BYTES]).hexdigest()
+        diagnosis["output_truncated"] = \
+            len(output) > HOOK_OUTPUT_LIMIT_BYTES
+        return diagnosis
+    except Exception as error:  # spawn failure etc.: recorded
+        diagnosis["error"] = ("%s: %s" % (type(error).__name__, error)
+                              )[:200]
+        return diagnosis
+    diagnosis["exit_code"] = returncode
+    diagnosis["status"] = "done" if returncode == 0 else "failed"
+    diagnosis["digest"] = hashlib.sha256(
+        output[:HOOK_OUTPUT_LIMIT_BYTES]).hexdigest()
+    diagnosis["output_truncated"] = \
+        len(output) > HOOK_OUTPUT_LIMIT_BYTES
+    return diagnosis
+
+
+def scan(payload, registry, now=None, hook_argv=None,
+         hook_timeout=None, hook_runner=None, persist_fn=None):
     """Apply one poll of decisions to ``registry`` (mutated in place).
 
-    Returns the scan summary dict. Pure apart from the registry
-    mutation: no I/O. ``now`` is epoch seconds (injectable).
+    Returns the scan summary dict. ``now`` is epoch seconds
+    (injectable). With ``hook_argv`` configured, pending-diagnosis
+    entries seen in this scan run the hook at most once per episode
+    (see module docstring); ``persist_fn(registry)``, when given, is
+    called with candidates marked ``running`` before any hook runs
+    (crash-safe at-most-once). Without a hook, pending entries seen
+    are marked ``skipped`` and nothing executes.
     """
+    hook_argv = validate_hook_argv(hook_argv)
+    hook_timeout = clamp_hook_timeout(hook_timeout)
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
     entries = registry.setdefault("entries", {})
@@ -294,7 +426,45 @@ def scan(payload, registry, now=None):
             entry["resolved_at"] = now
             resolved.append(fingerprint)
 
-    return {
+    # Diagnosis: pending entries seen this scan (new episode or
+    # registered before a hook was configured) are the only
+    # candidates; terminal states (done/failed/timeout/skipped/
+    # running) never re-fire for the same episode.
+    seen = new + repeat
+    candidates = [fp for fp in seen
+                  if (entries[fp].get("diagnosis") or {}).get(
+                      "status") == "pending"]
+    diagnosis_results = []
+    if hook_argv is None:
+        for fingerprint in candidates:
+            entries[fingerprint]["diagnosis"] = {
+                "status": "skipped", "ran_at": None,
+                "exit_code": None, "digest": None}
+            diagnosis_results.append({
+                "fingerprint": fingerprint,
+                "episode": entries[fingerprint]["episode"],
+                "status": "skipped"})
+    elif candidates:
+        runnable = candidates[:MAX_HOOK_RUNS_PER_SCAN]
+        for fingerprint in runnable:
+            entries[fingerprint]["diagnosis"] = {
+                "status": "running", "ran_at": now,
+                "exit_code": None, "digest": None}
+        if persist_fn is not None:
+            # Persist intent before executing: a crash mid-hook
+            # leaves terminal "running", never a duplicate run.
+            persist_fn(registry)
+        for fingerprint in runnable:
+            entry = entries[fingerprint]
+            entry["diagnosis"] = _run_hook(
+                hook_argv, entry, hook_timeout, now,
+                runner=hook_runner)
+            diagnosis_results.append({
+                "fingerprint": fingerprint,
+                "episode": entry["episode"],
+                "status": entry["diagnosis"]["status"]})
+
+    summary = {
         "schema": SCHEMA_SCAN,
         "scanned_at": now,
         "counts": {
@@ -312,19 +482,36 @@ def scan(payload, registry, now=None):
         "new": new,
         "repeat": repeat,
         "resolved": resolved,
+        "diagnosis": diagnosis_results,
     }
+    summary["counts"]["diagnosis_done"] = sum(
+        1 for r in diagnosis_results if r["status"] == "done")
+    summary["counts"]["diagnosis_failed"] = sum(
+        1 for r in diagnosis_results
+        if r["status"] in ("failed", "timeout"))
+    summary["counts"]["diagnosis_skipped"] = sum(
+        1 for r in diagnosis_results if r["status"] == "skipped")
+    return summary
 
 
-def scan_files(decisions_path, registry_path, now=None):
+def scan_files(decisions_path, registry_path, now=None,
+               hook_argv=None, hook_timeout=None, hook_runner=None):
     """Load decisions + registry, scan, persist registry atomically.
 
     Raises RegistryError / ValueError / OSError without writing
-    anything when either input is unreadable or corrupt.
+    anything when either input is unreadable/corrupt or the hook
+    configuration is invalid. Hook failure/timeout never prevents
+    the registry from persisting and never changes the outcome.
     """
+    hook_argv = validate_hook_argv(hook_argv)
+    hook_timeout = clamp_hook_timeout(hook_timeout)
     with open(decisions_path, encoding="utf-8") as handle:
         payload = json.load(handle)
     registry = load_registry(registry_path)
-    summary = scan(payload, registry, now=now)
+    summary = scan(
+        payload, registry, now=now, hook_argv=hook_argv,
+        hook_timeout=hook_timeout, hook_runner=hook_runner,
+        persist_fn=lambda reg: atomic_write_json(registry_path, reg))
     atomic_write_json(registry_path, registry)
     return summary
 
@@ -351,14 +538,36 @@ def main(argv=None):
     scan_cmd.add_argument("--now", type=float,
                           help="epoch seconds override "
                                "(testing/replay)")
+    scan_cmd.add_argument(
+        "--diagnosis-hook-json",
+        help='optional one-shot diagnosis hook as a JSON argv list, '
+             'e.g. \'["/path/to/hook", "{fingerprint}"]\'; runs at '
+             'most once per episode, never via a shell, context '
+             'JSON on stdin. Unset: register only, diagnosis=skipped')
+    scan_cmd.add_argument(
+        "--diagnosis-timeout", type=float,
+        default=DEFAULT_HOOK_TIMEOUT_S,
+        help="diagnosis hook timeout seconds (default %g, max %g)"
+             % (DEFAULT_HOOK_TIMEOUT_S, MAX_HOOK_TIMEOUT_S))
     args = parser.parse_args(argv)
 
     if args.now is not None and not math.isfinite(args.now):
         print("guardian_fingerprint: --now must be finite",
               file=sys.stderr)
         return 2
+    hook_argv = None
+    if args.diagnosis_hook_json:
+        try:
+            hook_argv = validate_hook_argv(
+                json.loads(args.diagnosis_hook_json))
+        except ValueError as error:
+            print("guardian_fingerprint: %s" % error, file=sys.stderr)
+            return 2
     try:
-        summary = scan_files(args.decisions, args.registry, now=args.now)
+        summary = scan_files(
+            args.decisions, args.registry, now=args.now,
+            hook_argv=hook_argv,
+            hook_timeout=args.diagnosis_timeout)
     except (RegistryError, OSError, ValueError) as error:
         print("guardian_fingerprint: %s" % error, file=sys.stderr)
         return 2
