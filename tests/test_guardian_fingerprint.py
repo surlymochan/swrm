@@ -76,7 +76,7 @@ class TestRegistration(FingerprintCase):
         self.assertEqual(entry["first_seen"], 1000.0)
         self.assertEqual(entry["last_seen"], 1000.0)
         self.assertIsNone(entry["resolved_at"])
-        self.assertEqual(entry["diagnosis"]["status"], "pending")
+        self.assertEqual(entry["diagnosis"]["status"], "skipped")
         self.assertEqual(summary["new"], [entry["fingerprint"]])
 
     def test_repeat_poll_counts_without_new_entry(self):
@@ -121,7 +121,7 @@ class TestRegistration(FingerprintCase):
         self.assertEqual(entry["seen_count"], 1)
         self.assertEqual(entry["first_seen"], 3000.0)
         self.assertIsNone(entry["resolved_at"])
-        self.assertEqual(entry["diagnosis"]["status"], "pending")
+        self.assertEqual(entry["diagnosis"]["status"], "skipped")
 
     def test_pause_and_allow_same_subject_pause_wins(self):
         self.run_scan([decision()], now=1000.0)
@@ -285,3 +285,217 @@ class TestCli(FingerprintCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDiagnosisHook(FingerprintCase):
+    """M55 slice 2 (#384): one-shot diagnosis hook."""
+
+    def counting_hook(self, exit_code=0, output="diagnosed"):
+        calls = []
+
+        def runner(argv, context, timeout):
+            calls.append((argv, context, timeout))
+            return {"returncode": exit_code, "output": output}
+        return calls, runner
+
+    def scan_hook(self, payload, runner, now=1000.0, **kwargs):
+        self.write_decisions(payload)
+        return gf.scan_files(
+            self.decisions_path, self.registry_path, now=now,
+            hook_argv=kwargs.pop("hook_argv", ["/bin/hook"]),
+            hook_runner=runner, **kwargs)
+
+    def test_new_episode_runs_hook_once_repeat_never(self):
+        calls, runner = self.counting_hook()
+        summary = self.scan_hook([decision()], runner, now=1000.0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(summary["counts"]["diagnosis_done"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["diagnosis"]["status"], "done")
+        self.assertEqual(entry["diagnosis"]["exit_code"], 0)
+        self.assertEqual(entry["diagnosis"]["ran_at"], 1000.0)
+        self.assertTrue(entry["diagnosis"]["digest"])
+        for now in (1060.0, 1120.0):
+            summary = self.scan_hook([decision()], runner, now=now)
+            self.assertEqual(summary["diagnosis"], [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.only_entry()["seen_count"], 3)
+
+    def test_new_episode_after_resolved_runs_again_once(self):
+        calls, runner = self.counting_hook()
+        self.scan_hook([decision()], runner, now=1000.0)
+        self.scan_hook([decision(decision="allow", state="ok",
+                                 reasons=())], runner, now=2000.0)
+        self.assertEqual(len(calls), 1)
+        self.scan_hook([decision()], runner, now=3000.0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1]["episode"], 2)
+        self.scan_hook([decision()], runner, now=3060.0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.only_entry()["episode"], 2)
+
+    def test_no_hook_skipped_zero_execution(self):
+        summary = self.run_scan([decision()], now=1000.0)
+        self.assertEqual(summary["counts"]["diagnosis_skipped"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["diagnosis"]["status"], "skipped")
+        self.assertIsNone(entry["diagnosis"]["ran_at"])
+        # skipped is terminal for the episode even if a hook is
+        # configured later.
+        calls, runner = self.counting_hook()
+        self.scan_hook([decision()], runner, now=1060.0)
+        self.assertEqual(len(calls), 0)
+
+    def test_pending_from_before_hook_configured_runs_once(self):
+        registry = gf.empty_registry()
+        gf.scan([decision()], registry, now=1000.0)
+        # Simulate a slice-1 registry: diagnosis still pending.
+        entry = next(iter(registry["entries"].values()))
+        entry["diagnosis"] = {"status": "pending", "ran_at": None,
+                              "exit_code": None, "digest": None}
+        calls, runner = self.counting_hook()
+        gf.scan([decision()], registry, now=1060.0,
+                hook_argv=["/bin/hook"], hook_runner=runner)
+        self.assertEqual(len(calls), 1)
+        gf.scan([decision()], registry, now=1120.0,
+                hook_argv=["/bin/hook"], hook_runner=runner)
+        self.assertEqual(len(calls), 1)
+
+    def test_hook_failure_recorded_no_retry_registry_persists(self):
+        calls, runner = self.counting_hook(exit_code=7)
+        summary = self.scan_hook([decision()], runner, now=1000.0)
+        self.assertEqual(summary["counts"]["diagnosis_failed"], 1)
+        entry = self.only_entry()  # registry persisted despite failure
+        self.assertEqual(entry["diagnosis"]["status"], "failed")
+        self.assertEqual(entry["diagnosis"]["exit_code"], 7)
+        self.scan_hook([decision()], runner, now=1060.0)
+        self.assertEqual(len(calls), 1)  # no retry storm
+
+    def test_hook_timeout_recorded_no_retry(self):
+        import subprocess as sp
+        calls = []
+
+        def runner(argv, context, timeout):
+            calls.append(argv)
+            raise sp.TimeoutExpired(argv, timeout, output=b"partial")
+        summary = self.scan_hook([decision()], runner, now=1000.0)
+        self.assertEqual(summary["counts"]["diagnosis_failed"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["diagnosis"]["status"], "timeout")
+        self.assertIsNone(entry["diagnosis"]["exit_code"])
+        self.assertTrue(entry["diagnosis"]["digest"])
+        self.scan_hook([decision()], runner, now=1060.0)
+        self.assertEqual(len(calls), 1)
+
+    def test_hook_spawn_error_recorded(self):
+        def runner(argv, context, timeout):
+            raise FileNotFoundError("no such hook")
+        summary = self.scan_hook([decision()], runner, now=1000.0)
+        self.assertEqual(summary["counts"]["diagnosis_failed"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["diagnosis"]["status"], "failed")
+        self.assertIn("FileNotFoundError", entry["diagnosis"]["error"])
+
+    def test_output_truncated_only_digest_stored(self):
+        calls, runner = self.counting_hook(output="x" * 50000)
+        self.scan_hook([decision()], runner, now=1000.0)
+        entry = self.only_entry()
+        self.assertTrue(entry["diagnosis"]["output_truncated"])
+        self.assertEqual(len(entry["diagnosis"]["digest"]), 64)
+        with open(self.registry_path, encoding="utf-8") as handle:
+            self.assertNotIn("xxxx", handle.read())
+
+    def test_placeholders_substituted_inside_argv_elements(self):
+        calls, runner = self.counting_hook()
+        self.scan_hook(
+            [decision()], runner, now=1000.0,
+            hook_argv=["/bin/hook", "fp={fingerprint}",
+                       "subject={subject}", "ep={episode}"])
+        argv, context, _timeout = calls[0]
+        entry = self.only_entry()
+        self.assertEqual(argv[1], "fp=" + entry["fingerprint"])
+        self.assertEqual(argv[2], "subject=lane:lane-1")
+        self.assertEqual(argv[3], "ep=1")
+        self.assertEqual(context["subject"], "lane:lane-1")
+        self.assertEqual(context["state"], "down")
+
+    def test_invalid_hook_config_rejected_before_write(self):
+        self.write_decisions([decision()])
+        for bad in ([], [""], [42], ["/bin/hook", "{bogus}"],
+                    "not-a-list"):
+            with self.assertRaises(ValueError):
+                gf.scan_files(self.decisions_path, self.registry_path,
+                              hook_argv=bad)
+        self.assertFalse(os.path.exists(self.registry_path))
+        with self.assertRaises(ValueError):
+            gf.scan_files(self.decisions_path, self.registry_path,
+                          hook_argv=["/bin/hook"], hook_timeout=0)
+        with self.assertRaises(ValueError):
+            gf.scan_files(self.decisions_path, self.registry_path,
+                          hook_argv=["/bin/hook"],
+                          hook_timeout=gf.MAX_HOOK_TIMEOUT_S + 1)
+
+    def test_hook_runs_capped_per_scan_excess_stays_pending(self):
+        calls, runner = self.counting_hook()
+        payload = [decision(subject="lane:s%d" % i)
+                   for i in range(gf.MAX_HOOK_RUNS_PER_SCAN + 3)]
+        self.scan_hook(payload, runner, now=1000.0)
+        self.assertEqual(len(calls), gf.MAX_HOOK_RUNS_PER_SCAN)
+        entries = self.registry()["entries"].values()
+        pending = [e for e in entries
+                   if e["diagnosis"]["status"] == "pending"]
+        self.assertEqual(len(pending), 3)
+        # Next scan drains the pending remainder, still once each.
+        self.scan_hook(payload, runner, now=1060.0)
+        self.assertEqual(len(calls), gf.MAX_HOOK_RUNS_PER_SCAN + 3)
+
+    def test_running_intent_persisted_before_hook_executes(self):
+        observed = {}
+
+        def runner(argv, context, timeout):
+            with open(self.registry_path, encoding="utf-8") as handle:
+                registry = json.load(handle)
+            entry = next(iter(registry["entries"].values()))
+            observed["status_during_hook"] = \
+                entry["diagnosis"]["status"]
+            return {"returncode": 0, "output": "ok"}
+        self.scan_hook([decision()], runner, now=1000.0)
+        self.assertEqual(observed["status_during_hook"], "running")
+        self.assertEqual(self.only_entry()["diagnosis"]["status"],
+                         "done")
+
+    def test_real_subprocess_hook_via_cli(self):
+        import contextlib
+        import io
+        import sys as _sys
+        count_path = os.path.join(self.dir, "hook-count.txt")
+        script = os.path.join(self.dir, "count_hook.py")
+        with open(script, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import sys\n"
+                "sys.stdin.read()\n"
+                "with open(%r, 'a') as fh:\n"
+                "    fh.write('ran\\n')\n"
+                "print('diagnosis output')\n" % count_path)
+        hook_json = json.dumps([_sys.executable, script])
+        self.write_decisions([decision()])
+        for now in ("1000", "1060", "1120"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = gf.main(["scan", "--decisions",
+                              self.decisions_path, "--registry",
+                              self.registry_path, "--now", now,
+                              "--diagnosis-hook-json", hook_json])
+            self.assertEqual(rc, 0)
+        with open(count_path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read().count("ran"), 1)
+        self.assertEqual(self.only_entry()["diagnosis"]["status"],
+                         "done")
+
+    def test_cli_invalid_hook_json_exit_2(self):
+        self.write_decisions([decision()])
+        rc = gf.main(["scan", "--decisions", self.decisions_path,
+                      "--registry", self.registry_path,
+                      "--diagnosis-hook-json", "{not json"])
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(self.registry_path))
