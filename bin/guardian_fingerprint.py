@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Guardian stage 14/15: failure fingerprint registry + one-shot
- diagnosis hook (M55, #382/#383/#384) and reopen-cooldown flap
- damping (M56, #387/#388).
+"""Guardian stage 14/15/16: failure fingerprint registry + one-shot
+ diagnosis hook (M55, #382/#383/#384), reopen-cooldown flap
+ damping (M56, #387/#388) and resolved retention/GC with
+ tombstones (M57, #392/#393).
 
 The guardian re-decides the same failure every poll cycle. Without a
 durable fingerprint registry, any downstream alerting or (optional,
@@ -98,6 +99,35 @@ Registries written before M56 (no flap fields) load unchanged;
 flap fields are filled in on demand. Malformed flap fields in an
 existing registry fail loud like any other corruption.
 
+Resolved retention/GC (M57 slice 1, #393): opt-in
+``--resolved-retention-seconds`` (default 0). With 0, behaviour is
+exactly M56: resolved entries are kept forever and no retention
+fields are written. The registry otherwise only ever grows -- one
+permanent entry per distinct subject/state/reason ever seen, fully
+re-validated and rewritten on every scan. With a positive
+retention, a resolved entry older than the window
+(``now - resolved_at > retention``) is pruned to a compact
+*tombstone* (``tombstones[fingerprint]``: episode, flap_count,
+last_flap_at, resolved_at, pruned_at) at the end of the scan; the
+summary carries a ``pruned`` list and ``counts.pruned`` /
+``counts.tombstones_total`` (present only when a retention is
+configured, mirroring the M56 flap fields). Unresolved entries are
+never pruned, and a resolved entry whose ``resolved_at`` is
+missing or non-finite is kept (fail-safe: never guess an age). A
+tombstoned fingerprint that reappears starts episode
+``tombstone.episode + 1`` with flap history carried over, consumes
+the tombstone, and gets a fresh ``pending`` diagnosis -- pruning
+never resets episode numbering or re-fires a diagnosis for an
+episode already diagnosed. Retention must be strictly greater
+than the reopen cooldown: pruning inside the cooldown window
+would forget the resolved episode the flap damping needs and
+re-open the M55 one-shot bypass, so ``0 < retention <= cooldown``
+fails loud (exit 2), never silently adjusted. Tombstones are
+capped at MAX_TOMBSTONES (oldest ``pruned_at`` evicted first), so
+the registry file stays bounded. Registries written before M57
+(no ``tombstones`` key) load unchanged; malformed tombstones fail
+loud like any other corruption.
+
 Exit codes: 0 scan completed (pause_new entries are a valid
 outcome), 2 usage error / unreadable or corrupt decisions or
 registry file.
@@ -127,6 +157,8 @@ MAX_STATE_LEN = 50
 MAX_REASON_LEN = 500
 FINGERPRINT_LEN = 16
 MAX_REOPEN_COOLDOWN_S = 604800.0  # 7 days
+MAX_RESOLVED_RETENTION_S = 31536000.0  # 365 days
+MAX_TOMBSTONES = 10000
 MAX_HOOK_RUNS_PER_SCAN = 20
 DEFAULT_HOOK_TIMEOUT_S = 60.0
 MAX_HOOK_TIMEOUT_S = 3600.0
@@ -266,7 +298,40 @@ def load_registry(path):
             raise RegistryError(
                 "fingerprint registry entry %r has a malformed "
                 "last_flap_at; refusing to overwrite it" % fingerprint)
+    # M57 tombstones are optional (pre-M57 registries lack the key)
+    # but, when present, must be well-formed.
+    tombstones = data.get("tombstones", {})
+    if not isinstance(tombstones, dict):
+        raise RegistryError(
+            "fingerprint registry tombstones has an unexpected "
+            "shape; refusing to overwrite it")
+    for fingerprint, tombstone in tombstones.items():
+        if not isinstance(tombstone, dict) \
+                or tombstone.get("fingerprint") != fingerprint \
+                or isinstance(tombstone.get("episode"), bool) \
+                or not isinstance(tombstone.get("episode"), int) \
+                or tombstone["episode"] < 1 \
+                or isinstance(tombstone.get("flap_count", 0), bool) \
+                or not isinstance(tombstone.get("flap_count", 0), int) \
+                or tombstone.get("flap_count", 0) < 0 \
+                or not _finite_number(tombstone.get("pruned_at")):
+            raise RegistryError(
+                "fingerprint registry tombstone %r is malformed; "
+                "refusing to overwrite it" % fingerprint)
+        for field in ("last_flap_at", "resolved_at"):
+            value = tombstone.get(field)
+            if value is not None and not _finite_number(value):
+                raise RegistryError(
+                    "fingerprint registry tombstone %r has a "
+                    "malformed %s; refusing to overwrite it"
+                    % (fingerprint, field))
     return data
+
+
+def _finite_number(value):
+    return not isinstance(value, bool) \
+        and isinstance(value, (int, float)) \
+        and math.isfinite(value)
 
 
 def atomic_write_json(path, payload):
@@ -326,6 +391,35 @@ def validate_reopen_cooldown(value):
             "reopen cooldown must be a number in [0, %g] seconds"
             % MAX_REOPEN_COOLDOWN_S)
     return float(value)
+
+
+def validate_resolved_retention(value, reopen_cooldown_seconds=0):
+    """Validated resolved retention seconds or raise ValueError.
+
+    ``None``/0 means disabled (exact M56 behaviour). Illegal values
+    (negative, non-finite, non-numeric, beyond the bound) fail
+    loud. A positive retention must be strictly greater than the
+    reopen cooldown: pruning a resolved entry inside the cooldown
+    window would forget the episode flap damping restores and
+    re-open the one-shot diagnosis bypass, so that combination is
+    a configuration error, never silently adjusted.
+    """
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value < 0 \
+            or value > MAX_RESOLVED_RETENTION_S:
+        raise ValueError(
+            "resolved retention must be a number in [0, %g] seconds"
+            % MAX_RESOLVED_RETENTION_S)
+    retention = float(value)
+    cooldown = validate_reopen_cooldown(reopen_cooldown_seconds)
+    if 0 < retention <= cooldown:
+        raise ValueError(
+            "resolved retention (%g s) must be greater than the "
+            "reopen cooldown (%g s); pruning inside the cooldown "
+            "window would defeat flap damping" % (retention, cooldown))
+    return retention
 
 
 def clamp_hook_timeout(value):
@@ -403,7 +497,7 @@ def _run_hook(hook_argv, entry, timeout, now, runner=None):
 
 def scan(payload, registry, now=None, hook_argv=None,
          hook_timeout=None, hook_runner=None, persist_fn=None,
-         reopen_cooldown_seconds=0):
+         reopen_cooldown_seconds=0, resolved_retention_seconds=0):
     """Apply one poll of decisions to ``registry`` (mutated in place).
 
     Returns the scan summary dict. ``now`` is epoch seconds
@@ -416,10 +510,15 @@ def scan(payload, registry, now=None, hook_argv=None,
     ``reopen_cooldown_seconds`` (M56, default 0 = M55 behaviour)
     restores the same episode when a resolved fingerprint reappears
     within the cooldown window; see the module docstring.
+    ``resolved_retention_seconds`` (M57, default 0 = M56 behaviour)
+    prunes long-resolved entries to tombstones; see the module
+    docstring.
     """
     hook_argv = validate_hook_argv(hook_argv)
     hook_timeout = clamp_hook_timeout(hook_timeout)
     cooldown = validate_reopen_cooldown(reopen_cooldown_seconds)
+    retention = validate_resolved_retention(
+        resolved_retention_seconds, cooldown)
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
     entries = registry.setdefault("entries", {})
@@ -448,10 +547,15 @@ def scan(payload, registry, now=None, hook_argv=None,
     # A subject paused and allowed in the same scan stays paused.
     allows -= paused_subjects
 
+    tombstones = registry.get("tombstones") or {}
     new, repeat, resolved, flap = [], [], [], []
     for fingerprint, (subject, state, reason) in sorted(pauses.items()):
         existing = entries.get(fingerprint)
         if existing is None:
+            # A tombstoned fingerprint continues its episode
+            # numbering and flap history; pruning must not reset
+            # either (M57). The tombstone is consumed.
+            tombstone = tombstones.pop(fingerprint, None)
             entry = {
                 "fingerprint": fingerprint,
                 "subject": subject,
@@ -460,14 +564,18 @@ def scan(payload, registry, now=None, hook_argv=None,
                 "first_seen": now,
                 "last_seen": now,
                 "seen_count": 1,
-                "episode": 1,
+                "episode": (int(tombstone["episode"]) + 1
+                            if tombstone else 1),
                 "status": "unresolved",
                 "resolved_at": None,
                 "diagnosis": _fresh_diagnosis(),
             }
-            if cooldown > 0:
-                entry["flap_count"] = 0
-                entry["last_flap_at"] = None
+            if cooldown > 0 or (tombstone
+                                and tombstone.get("flap_count")):
+                entry["flap_count"] = int(
+                    (tombstone or {}).get("flap_count") or 0)
+                entry["last_flap_at"] = (tombstone or {}).get(
+                    "last_flap_at")
             entries[fingerprint] = entry
             new.append(fingerprint)
         elif existing["status"] == "resolved" and cooldown > 0 \
@@ -564,6 +672,41 @@ def scan(payload, registry, now=None, hook_argv=None,
                 "episode": entry["episode"],
                 "status": entry["diagnosis"]["status"]})
 
+    # Retention/GC (M57): prune long-resolved entries to
+    # tombstones. Runs last, after pause/resolve/diagnosis, so an
+    # entry that reappeared or resolved in this scan is never
+    # pruned by it. Unresolved entries and entries without a
+    # finite resolved_at are always kept.
+    pruned = []
+    if retention > 0:
+        tombstones = registry.setdefault("tombstones", {})
+        for fingerprint in sorted(list(entries)):
+            entry = entries[fingerprint]
+            if entry["status"] != "resolved" \
+                    or not _finite_number(entry.get("resolved_at")) \
+                    or now - entry["resolved_at"] <= retention:
+                continue
+            tombstones[fingerprint] = {
+                "fingerprint": fingerprint,
+                "episode": int(entry.get("episode") or 1),
+                "flap_count": int(entry.get("flap_count") or 0),
+                "last_flap_at": entry.get("last_flap_at"),
+                "resolved_at": entry["resolved_at"],
+                "pruned_at": now,
+            }
+            del entries[fingerprint]
+            pruned.append(fingerprint)
+        # Bounded tombstones: evict oldest pruned_at first. An
+        # evicted tombstone loses episode continuity only; the
+        # fingerprint would restart at episode 1 if it ever
+        # reappears after MAX_TOMBSTONES newer prunes.
+        while len(tombstones) > MAX_TOMBSTONES:
+            oldest = min(
+                tombstones,
+                key=lambda fp: (tombstones[fp].get("pruned_at") or 0,
+                                fp))
+            del tombstones[oldest]
+
     summary = {
         "schema": SCHEMA_SCAN,
         "scanned_at": now,
@@ -587,6 +730,11 @@ def scan(payload, registry, now=None, hook_argv=None,
     if cooldown > 0:
         summary["counts"]["flap"] = len(flap)
         summary["flap"] = flap
+    if retention > 0:
+        summary["counts"]["pruned"] = len(pruned)
+        summary["counts"]["tombstones_total"] = len(
+            registry.get("tombstones") or {})
+        summary["pruned"] = pruned
     summary["counts"]["diagnosis_done"] = sum(
         1 for r in diagnosis_results if r["status"] == "done")
     summary["counts"]["diagnosis_failed"] = sum(
@@ -599,7 +747,8 @@ def scan(payload, registry, now=None, hook_argv=None,
 
 def scan_files(decisions_path, registry_path, now=None,
                hook_argv=None, hook_timeout=None, hook_runner=None,
-               reopen_cooldown_seconds=0):
+               reopen_cooldown_seconds=0,
+               resolved_retention_seconds=0):
     """Load decisions + registry, scan, persist registry atomically.
 
     Raises RegistryError / ValueError / OSError without writing
@@ -611,6 +760,8 @@ def scan_files(decisions_path, registry_path, now=None,
     hook_timeout = clamp_hook_timeout(hook_timeout)
     reopen_cooldown_seconds = validate_reopen_cooldown(
         reopen_cooldown_seconds)
+    resolved_retention_seconds = validate_resolved_retention(
+        resolved_retention_seconds, reopen_cooldown_seconds)
     with open(decisions_path, encoding="utf-8") as handle:
         payload = json.load(handle)
     registry = load_registry(registry_path)
@@ -618,6 +769,7 @@ def scan_files(decisions_path, registry_path, now=None,
         payload, registry, now=now, hook_argv=hook_argv,
         hook_timeout=hook_timeout, hook_runner=hook_runner,
         reopen_cooldown_seconds=reopen_cooldown_seconds,
+        resolved_retention_seconds=resolved_retention_seconds,
         persist_fn=lambda reg: atomic_write_json(registry_path, reg))
     atomic_write_json(registry_path, registry)
     return summary
@@ -660,6 +812,15 @@ def main(argv=None):
              "Default 0 = M55 behaviour; max %g; illegal values "
              "exit 2" % MAX_REOPEN_COOLDOWN_S)
     scan_cmd.add_argument(
+        "--resolved-retention-seconds", type=float, default=0,
+        help="opt-in registry GC (M57): a resolved fingerprint "
+             "older than this many seconds is pruned to a compact "
+             "tombstone (episode/flap history retained, reappearance "
+             "continues episode numbering). Default 0 = keep "
+             "forever (M56 behaviour); max %g; must be greater "
+             "than --reopen-cooldown-seconds; illegal values exit 2"
+             % MAX_RESOLVED_RETENTION_S)
+    scan_cmd.add_argument(
         "--diagnosis-timeout", type=float,
         default=DEFAULT_HOOK_TIMEOUT_S,
         help="diagnosis hook timeout seconds (default %g, max %g)"
@@ -683,7 +844,9 @@ def main(argv=None):
             args.decisions, args.registry, now=args.now,
             hook_argv=hook_argv,
             hook_timeout=args.diagnosis_timeout,
-            reopen_cooldown_seconds=args.reopen_cooldown_seconds)
+            reopen_cooldown_seconds=args.reopen_cooldown_seconds,
+            resolved_retention_seconds=(
+                args.resolved_retention_seconds))
     except (RegistryError, OSError, ValueError) as error:
         print("guardian_fingerprint: %s" % error, file=sys.stderr)
         return 2
