@@ -499,3 +499,201 @@ class TestDiagnosisHook(FingerprintCase):
                       "--diagnosis-hook-json", "{not json"])
         self.assertEqual(rc, 2)
         self.assertFalse(os.path.exists(self.registry_path))
+
+
+class TestReopenCooldown(FingerprintCase):
+    """M56 slice 1 (#388): reopen-cooldown flap damping."""
+
+    def scan_cd(self, payload, now, cooldown=600.0, runner=None):
+        self.write_decisions(payload)
+        kwargs = {"reopen_cooldown_seconds": cooldown}
+        if runner is not None:
+            kwargs["hook_argv"] = ["/bin/hook"]
+            kwargs["hook_runner"] = runner
+        return gf.scan_files(self.decisions_path, self.registry_path,
+                             now=now, **kwargs)
+
+    def counting_hook(self):
+        calls = []
+
+        def runner(argv, context, timeout):
+            calls.append(context)
+            return {"returncode": 0, "output": "diagnosed"}
+        return calls, runner
+
+    def allow(self):
+        return [decision(decision="allow", state="ok", reasons=())]
+
+    def test_flap_within_cooldown_restores_same_episode_no_hook(self):
+        calls, runner = self.counting_hook()
+        self.scan_cd([decision()], now=1000.0, runner=runner)
+        self.scan_cd([decision()], now=1060.0, runner=runner)
+        self.scan_cd(self.allow(), now=2000.0, runner=runner)
+        self.assertEqual(len(calls), 1)
+        summary = self.scan_cd([decision()], now=2300.0, runner=runner)
+        self.assertEqual(summary["counts"]["new"], 0)
+        self.assertEqual(summary["counts"]["repeat"], 0)
+        self.assertEqual(summary["counts"]["flap"], 1)
+        entry = self.only_entry()
+        self.assertEqual(summary["flap"], [entry["fingerprint"]])
+        self.assertEqual(entry["episode"], 1)
+        self.assertEqual(entry["first_seen"], 1000.0)
+        self.assertEqual(entry["seen_count"], 3)  # keeps counting
+        self.assertEqual(entry["status"], "unresolved")
+        self.assertIsNone(entry["resolved_at"])
+        self.assertEqual(entry["flap_count"], 1)
+        self.assertEqual(entry["last_flap_at"], 2300.0)
+        self.assertEqual(entry["diagnosis"]["status"], "done")
+        self.assertEqual(len(calls), 1)  # hook not re-triggered
+        self.assertEqual(summary["diagnosis"], [])
+
+    def test_flap_at_cooldown_boundary_restores(self):
+        self.scan_cd([decision()], now=1000.0)
+        self.scan_cd(self.allow(), now=2000.0)
+        summary = self.scan_cd([decision()], now=2600.0)  # == cooldown
+        self.assertEqual(summary["counts"]["flap"], 1)
+        self.assertEqual(self.only_entry()["episode"], 1)
+
+    def test_reappearance_after_cooldown_new_episode_hook_again(self):
+        calls, runner = self.counting_hook()
+        self.scan_cd([decision()], now=1000.0, runner=runner)
+        self.scan_cd(self.allow(), now=2000.0, runner=runner)
+        self.scan_cd([decision()], now=2300.0, runner=runner)  # flap
+        self.scan_cd(self.allow(), now=2400.0, runner=runner)
+        summary = self.scan_cd([decision()], now=3001.0, runner=runner)
+        self.assertEqual(summary["counts"]["new"], 1)
+        self.assertEqual(summary["counts"]["flap"], 0)
+        entry = self.only_entry()
+        self.assertEqual(entry["episode"], 2)
+        self.assertEqual(entry["seen_count"], 1)
+        self.assertEqual(entry["first_seen"], 3001.0)
+        self.assertEqual(entry["flap_count"], 1)  # cumulative, retained
+        self.assertEqual(entry["last_flap_at"], 2300.0)
+        self.assertEqual(entry["diagnosis"]["status"], "done")
+        self.assertEqual(len(calls), 2)  # once per episode
+        self.assertEqual(calls[1]["episode"], 2)
+
+    def test_flap_count_accumulates_across_flaps(self):
+        self.scan_cd([decision()], now=1000.0)
+        for resolved_at, flap_at in ((1100.0, 1200.0), (1300.0, 1400.0),
+                                     (1500.0, 1600.0)):
+            self.scan_cd(self.allow(), now=resolved_at)
+            summary = self.scan_cd([decision()], now=flap_at)
+            self.assertEqual(summary["counts"]["flap"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["episode"], 1)
+        self.assertEqual(entry["flap_count"], 3)
+        self.assertEqual(entry["last_flap_at"], 1600.0)
+        self.assertEqual(entry["seen_count"], 4)
+        self.assertEqual(entry["diagnosis"]["status"], "skipped")
+
+    def test_default_zero_cooldown_is_exact_m55_behaviour(self):
+        summary = self.run_scan([decision()], now=1000.0)
+        self.assertNotIn("flap", summary)
+        self.assertNotIn("flap", summary["counts"])
+        entry = self.only_entry()
+        self.assertNotIn("flap_count", entry)
+        self.assertNotIn("last_flap_at", entry)
+        self.run_scan(self.allow(), now=1010.0)
+        # Even 1s after resolving, default 0 opens a new episode.
+        summary = self.run_scan([decision()], now=1011.0)
+        self.assertEqual(summary["counts"]["new"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["episode"], 2)
+        self.assertEqual(entry["seen_count"], 1)
+        self.assertNotIn("flap_count", entry)
+
+    def test_illegal_cooldown_rejected_before_write(self):
+        self.write_decisions([decision()])
+        for bad in (-1, -0.5, float("nan"), float("inf"), True,
+                    "600", gf.MAX_REOPEN_COOLDOWN_S + 1):
+            with self.assertRaises(ValueError):
+                gf.scan_files(self.decisions_path, self.registry_path,
+                              now=1000.0, reopen_cooldown_seconds=bad)
+        self.assertFalse(os.path.exists(self.registry_path))
+        # Boundary values are legal.
+        self.assertEqual(gf.validate_reopen_cooldown(0), 0.0)
+        self.assertEqual(gf.validate_reopen_cooldown(None), 0.0)
+        self.assertEqual(
+            gf.validate_reopen_cooldown(gf.MAX_REOPEN_COOLDOWN_S),
+            gf.MAX_REOPEN_COOLDOWN_S)
+
+    def test_cli_illegal_cooldown_exit_2_no_write(self):
+        self.write_decisions([decision()])
+        for bad in ("-5", "nan", "inf", "999999999"):
+            rc = gf.main(["scan", "--decisions", self.decisions_path,
+                          "--registry", self.registry_path,
+                          "--now", "1000",
+                          "--reopen-cooldown-seconds", bad])
+            self.assertEqual(rc, 2)
+        self.assertFalse(os.path.exists(self.registry_path))
+
+    def test_cli_cooldown_flap_round_trip(self):
+        import contextlib
+        import io
+        self.write_decisions([decision()])
+        for now, payload in (("1000", [decision()]),
+                             ("1100", self.allow()),
+                             ("1200", [decision()])):
+            self.write_decisions(payload)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = gf.main(["scan", "--decisions",
+                              self.decisions_path, "--registry",
+                              self.registry_path, "--now", now,
+                              "--reopen-cooldown-seconds", "600"])
+            self.assertEqual(rc, 0)
+            summary = json.loads(out.getvalue())
+        self.assertEqual(summary["counts"]["flap"], 1)
+        self.assertEqual(self.only_entry()["episode"], 1)
+
+    def test_pre_m56_registry_without_flap_fields(self):
+        # Hand-write an M55-shaped registry: resolved, no flap fields.
+        fp = gf.fingerprint_for(
+            "lane:lane-1", "down",
+            ["state down pauses new assignments immediately"])
+        registry = {"schema": gf.SCHEMA_REGISTRY, "entries": {fp: {
+            "fingerprint": fp, "subject": "lane:lane-1",
+            "state": "down",
+            "reason": "state down pauses new assignments immediately",
+            "first_seen": 1000.0, "last_seen": 1060.0,
+            "seen_count": 2, "episode": 1, "status": "resolved",
+            "resolved_at": 2000.0,
+            "diagnosis": {"status": "done", "ran_at": 1000.0,
+                          "exit_code": 0, "digest": "ab" * 32},
+        }}}
+        with open(self.registry_path, "w", encoding="utf-8") as handle:
+            json.dump(registry, handle)
+        summary = self.scan_cd([decision()], now=2300.0)
+        self.assertEqual(summary["counts"]["flap"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["episode"], 1)
+        self.assertEqual(entry["seen_count"], 3)
+        self.assertEqual(entry["flap_count"], 1)
+        self.assertEqual(entry["diagnosis"]["status"], "done")
+
+    def test_corrupt_registry_with_cooldown_fails_loud(self):
+        with open(self.registry_path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        self.write_decisions([decision()])
+        with self.assertRaises(gf.RegistryError):
+            gf.scan_files(self.decisions_path, self.registry_path,
+                          now=1000.0, reopen_cooldown_seconds=600)
+        with open(self.registry_path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "{not json")
+
+    def test_malformed_flap_fields_fail_loud(self):
+        fp = gf.fingerprint_for("lane:lane-1", "down", ["x"])
+        for bad_entry in ({"flap_count": -1}, {"flap_count": "2"},
+                          {"flap_count": True},
+                          {"last_flap_at": "soon"},
+                          {"last_flap_at": float("nan")}):
+            entry = {"fingerprint": fp, "subject": "lane:lane-1",
+                     "status": "resolved"}
+            entry.update(bad_entry)
+            with open(self.registry_path, "w",
+                      encoding="utf-8") as handle:
+                json.dump({"schema": gf.SCHEMA_REGISTRY,
+                           "entries": {fp: entry}}, handle)
+            with self.assertRaises(gf.RegistryError):
+                gf.load_registry(self.registry_path)

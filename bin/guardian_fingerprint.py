@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Guardian stage 14: failure fingerprint registry + one-shot
- diagnosis hook (M55, #382/#383/#384).
+"""Guardian stage 14/15: failure fingerprint registry + one-shot
+ diagnosis hook (M55, #382/#383/#384) and reopen-cooldown flap
+ damping (M56, #387/#388).
 
 The guardian re-decides the same failure every poll cycle. Without a
 durable fingerprint registry, any downstream alerting or (optional,
@@ -71,6 +72,32 @@ that is never re-fired, rather than a duplicate diagnosis. At most
 MAX_HOOK_RUNS_PER_SCAN hooks run per scan; excess candidates stay
 ``pending`` for the next scan.
 
+Reopen cooldown (M56 slice 1, #388): opt-in
+``--reopen-cooldown-seconds`` (default 0). With 0, behaviour is
+exactly M55: a resolved fingerprint that reappears always starts a
+new episode, and no flap fields are written. With a positive
+cooldown, a resolved fingerprint that reappears within the window
+(``now - resolved_at <= cooldown``) *restores the same episode*
+instead of minting a new one: episode number and ``first_seen`` are
+unchanged, ``seen_count`` keeps counting, the diagnosis record is
+kept as-is and the hook is not re-triggered by the flap scan (a
+still-``pending`` diagnosis stays pending for a later repeat scan;
+terminal states stay terminal). The flap is recorded by
+incrementing ``flap_count`` and setting ``last_flap_at``; the scan
+summary carries a ``flap`` list and ``counts.flap`` distinct from
+``new``/``repeat`` (present only when a cooldown is configured).
+Reappearance after the window starts a new episode as in M55
+(episode + 1, ``seen_count`` reset, fresh ``pending`` diagnosis),
+with ``flap_count``/``last_flap_at`` retained cumulatively across
+episodes. This closes the flapping loophole in the M55 one-shot
+guarantee: a subject oscillating pause/allow inside the window
+cannot mint a fresh episode (and a fresh diagnosis) per flap.
+The cooldown is bounded-validated (finite, 0..MAX_REOPEN_COOLDOWN_S);
+illegal values fail loud (exit 2), never silently clamped.
+Registries written before M56 (no flap fields) load unchanged;
+flap fields are filled in on demand. Malformed flap fields in an
+existing registry fail loud like any other corruption.
+
 Exit codes: 0 scan completed (pause_new entries are a valid
 outcome), 2 usage error / unreadable or corrupt decisions or
 registry file.
@@ -99,6 +126,7 @@ MAX_SUBJECT_LEN = 200
 MAX_STATE_LEN = 50
 MAX_REASON_LEN = 500
 FINGERPRINT_LEN = 16
+MAX_REOPEN_COOLDOWN_S = 604800.0  # 7 days
 MAX_HOOK_RUNS_PER_SCAN = 20
 DEFAULT_HOOK_TIMEOUT_S = 60.0
 MAX_HOOK_TIMEOUT_S = 3600.0
@@ -222,6 +250,22 @@ def load_registry(path):
             raise RegistryError(
                 "fingerprint registry entry %r is malformed; "
                 "refusing to overwrite it" % fingerprint)
+        # M56 flap fields are optional (pre-M56 registries lack
+        # them) but, when present, must be well-formed.
+        flap_count = entry.get("flap_count", 0)
+        if isinstance(flap_count, bool) \
+                or not isinstance(flap_count, int) or flap_count < 0:
+            raise RegistryError(
+                "fingerprint registry entry %r has a malformed "
+                "flap_count; refusing to overwrite it" % fingerprint)
+        last_flap_at = entry.get("last_flap_at")
+        if last_flap_at is not None and (
+                isinstance(last_flap_at, bool)
+                or not isinstance(last_flap_at, (int, float))
+                or not math.isfinite(last_flap_at)):
+            raise RegistryError(
+                "fingerprint registry entry %r has a malformed "
+                "last_flap_at; refusing to overwrite it" % fingerprint)
     return data
 
 
@@ -264,6 +308,24 @@ def validate_hook_argv(hook_argv):
                     "diagnosis hook placeholder {%s} is not one of %s"
                     % (name, list(_ALLOWED_PLACEHOLDERS)))
     return list(hook_argv)
+
+
+def validate_reopen_cooldown(value):
+    """Validated reopen cooldown seconds or raise ValueError.
+
+    ``None``/0 means disabled (exact M55 behaviour). Illegal values
+    (negative, non-finite, non-numeric, beyond the bound) fail loud;
+    they are never silently clamped.
+    """
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value < 0 \
+            or value > MAX_REOPEN_COOLDOWN_S:
+        raise ValueError(
+            "reopen cooldown must be a number in [0, %g] seconds"
+            % MAX_REOPEN_COOLDOWN_S)
+    return float(value)
 
 
 def clamp_hook_timeout(value):
@@ -340,7 +402,8 @@ def _run_hook(hook_argv, entry, timeout, now, runner=None):
 
 
 def scan(payload, registry, now=None, hook_argv=None,
-         hook_timeout=None, hook_runner=None, persist_fn=None):
+         hook_timeout=None, hook_runner=None, persist_fn=None,
+         reopen_cooldown_seconds=0):
     """Apply one poll of decisions to ``registry`` (mutated in place).
 
     Returns the scan summary dict. ``now`` is epoch seconds
@@ -350,9 +413,13 @@ def scan(payload, registry, now=None, hook_argv=None,
     called with candidates marked ``running`` before any hook runs
     (crash-safe at-most-once). Without a hook, pending entries seen
     are marked ``skipped`` and nothing executes.
+    ``reopen_cooldown_seconds`` (M56, default 0 = M55 behaviour)
+    restores the same episode when a resolved fingerprint reappears
+    within the cooldown window; see the module docstring.
     """
     hook_argv = validate_hook_argv(hook_argv)
     hook_timeout = clamp_hook_timeout(hook_timeout)
+    cooldown = validate_reopen_cooldown(reopen_cooldown_seconds)
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
     entries = registry.setdefault("entries", {})
@@ -381,11 +448,11 @@ def scan(payload, registry, now=None, hook_argv=None,
     # A subject paused and allowed in the same scan stays paused.
     allows -= paused_subjects
 
-    new, repeat, resolved = [], [], []
+    new, repeat, resolved, flap = [], [], [], []
     for fingerprint, (subject, state, reason) in sorted(pauses.items()):
         existing = entries.get(fingerprint)
         if existing is None:
-            entries[fingerprint] = {
+            entry = {
                 "fingerprint": fingerprint,
                 "subject": subject,
                 "state": state,
@@ -398,7 +465,32 @@ def scan(payload, registry, now=None, hook_argv=None,
                 "resolved_at": None,
                 "diagnosis": _fresh_diagnosis(),
             }
+            if cooldown > 0:
+                entry["flap_count"] = 0
+                entry["last_flap_at"] = None
+            entries[fingerprint] = entry
             new.append(fingerprint)
+        elif existing["status"] == "resolved" and cooldown > 0 \
+                and isinstance(existing.get("resolved_at"),
+                               (int, float)) \
+                and not isinstance(existing.get("resolved_at"), bool) \
+                and math.isfinite(existing["resolved_at"]) \
+                and now - existing["resolved_at"] <= cooldown:
+            # Flap inside the cooldown window: restore the same
+            # episode. Episode/first_seen/diagnosis are untouched,
+            # so the one-shot hook cannot re-fire for this episode.
+            existing["subject"] = subject
+            existing["state"] = state
+            existing["reason"] = reason
+            existing["last_seen"] = now
+            existing["seen_count"] = \
+                int(existing.get("seen_count") or 0) + 1
+            existing["status"] = "unresolved"
+            existing["resolved_at"] = None
+            existing["flap_count"] = \
+                int(existing.get("flap_count") or 0) + 1
+            existing["last_flap_at"] = now
+            flap.append(fingerprint)
         elif existing["status"] == "resolved":
             existing.update({
                 "subject": subject,
@@ -412,6 +504,11 @@ def scan(payload, registry, now=None, hook_argv=None,
                 "resolved_at": None,
                 "diagnosis": _fresh_diagnosis(),
             })
+            if cooldown > 0:
+                # flap_count/last_flap_at are cumulative across
+                # episodes; fill them in for pre-M56 registries.
+                existing.setdefault("flap_count", 0)
+                existing.setdefault("last_flap_at", None)
             new.append(fingerprint)
         else:
             existing["last_seen"] = now
@@ -429,7 +526,10 @@ def scan(payload, registry, now=None, hook_argv=None,
     # Diagnosis: pending entries seen this scan (new episode or
     # registered before a hook was configured) are the only
     # candidates; terminal states (done/failed/timeout/skipped/
-    # running) never re-fire for the same episode.
+    # running) never re-fire for the same episode. Flap-restored
+    # entries are deliberately not candidates: a flap scan never
+    # triggers the hook (a still-pending diagnosis waits for a
+    # later repeat scan, still at most once for the episode).
     seen = new + repeat
     candidates = [fp for fp in seen
                   if (entries[fp].get("diagnosis") or {}).get(
@@ -484,6 +584,9 @@ def scan(payload, registry, now=None, hook_argv=None,
         "resolved": resolved,
         "diagnosis": diagnosis_results,
     }
+    if cooldown > 0:
+        summary["counts"]["flap"] = len(flap)
+        summary["flap"] = flap
     summary["counts"]["diagnosis_done"] = sum(
         1 for r in diagnosis_results if r["status"] == "done")
     summary["counts"]["diagnosis_failed"] = sum(
@@ -495,7 +598,8 @@ def scan(payload, registry, now=None, hook_argv=None,
 
 
 def scan_files(decisions_path, registry_path, now=None,
-               hook_argv=None, hook_timeout=None, hook_runner=None):
+               hook_argv=None, hook_timeout=None, hook_runner=None,
+               reopen_cooldown_seconds=0):
     """Load decisions + registry, scan, persist registry atomically.
 
     Raises RegistryError / ValueError / OSError without writing
@@ -505,12 +609,15 @@ def scan_files(decisions_path, registry_path, now=None,
     """
     hook_argv = validate_hook_argv(hook_argv)
     hook_timeout = clamp_hook_timeout(hook_timeout)
+    reopen_cooldown_seconds = validate_reopen_cooldown(
+        reopen_cooldown_seconds)
     with open(decisions_path, encoding="utf-8") as handle:
         payload = json.load(handle)
     registry = load_registry(registry_path)
     summary = scan(
         payload, registry, now=now, hook_argv=hook_argv,
         hook_timeout=hook_timeout, hook_runner=hook_runner,
+        reopen_cooldown_seconds=reopen_cooldown_seconds,
         persist_fn=lambda reg: atomic_write_json(registry_path, reg))
     atomic_write_json(registry_path, registry)
     return summary
@@ -545,6 +652,14 @@ def main(argv=None):
              'most once per episode, never via a shell, context '
              'JSON on stdin. Unset: register only, diagnosis=skipped')
     scan_cmd.add_argument(
+        "--reopen-cooldown-seconds", type=float, default=0,
+        help="opt-in flap damping (M56): a resolved fingerprint "
+             "reappearing within this many seconds restores the "
+             "same episode (diagnosis not re-triggered, flap_count "
+             "incremented) instead of starting a new episode. "
+             "Default 0 = M55 behaviour; max %g; illegal values "
+             "exit 2" % MAX_REOPEN_COOLDOWN_S)
+    scan_cmd.add_argument(
         "--diagnosis-timeout", type=float,
         default=DEFAULT_HOOK_TIMEOUT_S,
         help="diagnosis hook timeout seconds (default %g, max %g)"
@@ -567,7 +682,8 @@ def main(argv=None):
         summary = scan_files(
             args.decisions, args.registry, now=args.now,
             hook_argv=hook_argv,
-            hook_timeout=args.diagnosis_timeout)
+            hook_timeout=args.diagnosis_timeout,
+            reopen_cooldown_seconds=args.reopen_cooldown_seconds)
     except (RegistryError, OSError, ValueError) as error:
         print("guardian_fingerprint: %s" % error, file=sys.stderr)
         return 2
