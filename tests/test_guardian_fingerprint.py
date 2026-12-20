@@ -697,3 +697,237 @@ class TestReopenCooldown(FingerprintCase):
                            "entries": {fp: entry}}, handle)
             with self.assertRaises(gf.RegistryError):
                 gf.load_registry(self.registry_path)
+
+
+class TestResolvedRetention(FingerprintCase):
+    """M57 slice 1 (#393): resolved retention/GC + tombstones."""
+
+    def scan_ret(self, payload, now, retention=3600.0, cooldown=0,
+                 runner=None):
+        self.write_decisions(payload)
+        kwargs = {"resolved_retention_seconds": retention,
+                  "reopen_cooldown_seconds": cooldown}
+        if runner is not None:
+            kwargs["hook_argv"] = ["/bin/hook"]
+            kwargs["hook_runner"] = runner
+        return gf.scan_files(self.decisions_path, self.registry_path,
+                             now=now, **kwargs)
+
+    def counting_hook(self):
+        calls = []
+
+        def runner(argv, context, timeout):
+            calls.append(context)
+            return {"returncode": 0, "output": "diagnosed"}
+        return calls, runner
+
+    def allow(self, subject="lane:lane-1"):
+        return [decision(subject=subject, decision="allow",
+                         state="ok", reasons=())]
+
+    def test_default_zero_retention_is_exact_m56_behaviour(self):
+        summary = self.run_scan([decision()], now=1000.0)
+        self.assertNotIn("pruned", summary)
+        self.assertNotIn("pruned", summary["counts"])
+        self.assertNotIn("tombstones_total", summary["counts"])
+        self.run_scan(self.allow(), now=1010.0)
+        # Resolved entry kept forever without a retention.
+        summary = self.run_scan([], now=1010.0 + 10 * 365 * 86400)
+        self.assertNotIn("pruned", summary)
+        entry = self.only_entry()
+        self.assertEqual(entry["status"], "resolved")
+        self.assertNotIn("tombstones", self.registry())
+
+    def test_resolved_past_retention_pruned_to_tombstone(self):
+        self.scan_ret([decision()], now=1000.0)
+        self.scan_ret(self.allow(), now=2000.0)
+        # Boundary: exactly retention old is not yet pruned.
+        summary = self.scan_ret([], now=5600.0)
+        self.assertEqual(summary["counts"]["pruned"], 0)
+        self.assertEqual(summary["pruned"], [])
+        self.assertEqual(summary["counts"]["tombstones_total"], 0)
+        self.assertEqual(self.only_entry()["status"], "resolved")
+        summary = self.scan_ret([], now=5601.0)
+        self.assertEqual(summary["counts"]["pruned"], 1)
+        self.assertEqual(summary["counts"]["tombstones_total"], 1)
+        registry = self.registry()
+        self.assertEqual(registry["entries"], {})
+        fingerprint = summary["pruned"][0]
+        tombstone = registry["tombstones"][fingerprint]
+        self.assertEqual(tombstone["fingerprint"], fingerprint)
+        self.assertEqual(tombstone["episode"], 1)
+        self.assertEqual(tombstone["flap_count"], 0)
+        self.assertIsNone(tombstone["last_flap_at"])
+        self.assertEqual(tombstone["resolved_at"], 2000.0)
+        self.assertEqual(tombstone["pruned_at"], 5601.0)
+
+    def test_unresolved_and_fresh_resolved_never_pruned(self):
+        self.scan_ret([decision(),
+                       decision(subject="lane:lane-2")], now=1000.0)
+        self.scan_ret(self.allow("lane:lane-2"), now=5000.0)
+        summary = self.scan_ret([], now=5000.0 + 3599.0)
+        self.assertEqual(summary["counts"]["pruned"], 0)
+        entries = self.registry()["entries"]
+        self.assertEqual(len(entries), 2)
+        statuses = sorted(e["status"] for e in entries.values())
+        self.assertEqual(statuses, ["resolved", "unresolved"])
+        # Even far future: unresolved survives, resolved prunes.
+        summary = self.scan_ret([], now=5000.0 + 3601.0)
+        self.assertEqual(summary["counts"]["pruned"], 1)
+        entry = self.only_entry()
+        self.assertEqual(entry["subject"], "lane:lane-1")
+        self.assertEqual(entry["status"], "unresolved")
+
+    def test_tombstone_reappearance_continues_episode_hook_once(self):
+        calls, runner = self.counting_hook()
+        self.scan_ret([decision()], now=1000.0, runner=runner)
+        self.scan_ret(self.allow(), now=2000.0, runner=runner)
+        self.scan_ret([], now=5601.0, runner=runner)
+        self.assertEqual(len(calls), 1)
+        summary = self.scan_ret([decision()], now=6000.0,
+                                runner=runner)
+        self.assertEqual(summary["counts"]["new"], 1)
+        self.assertEqual(summary["counts"]["pruned"], 0)
+        self.assertEqual(summary["counts"]["tombstones_total"], 0)
+        entry = self.only_entry()
+        self.assertEqual(entry["episode"], 2)  # not reset to 1
+        self.assertEqual(entry["seen_count"], 1)
+        self.assertEqual(entry["diagnosis"]["status"], "done")
+        self.assertEqual(len(calls), 2)  # exactly once per episode
+        self.assertEqual(calls[1]["episode"], 2)
+        self.assertEqual(self.registry()["tombstones"], {})
+        # Repeat scan does not re-fire.
+        self.scan_ret([decision()], now=6060.0, runner=runner)
+        self.assertEqual(len(calls), 2)
+
+    def test_tombstone_preserves_flap_history(self):
+        self.scan_ret([decision()], now=1000.0, cooldown=600.0)
+        self.scan_ret(self.allow(), now=1100.0, cooldown=600.0)
+        summary = self.scan_ret([decision()], now=1200.0,
+                                cooldown=600.0)  # flap
+        self.assertEqual(summary["counts"]["flap"], 1)
+        self.scan_ret(self.allow(), now=1300.0, cooldown=600.0)
+        summary = self.scan_ret([], now=1300.0 + 3601.0,
+                                cooldown=600.0)
+        self.assertEqual(summary["counts"]["pruned"], 1)
+        tombstone = next(iter(
+            self.registry()["tombstones"].values()))
+        self.assertEqual(tombstone["episode"], 1)
+        self.assertEqual(tombstone["flap_count"], 1)
+        self.assertEqual(tombstone["last_flap_at"], 1200.0)
+        self.scan_ret([decision()], now=6000.0, cooldown=600.0)
+        entry = self.only_entry()
+        self.assertEqual(entry["episode"], 2)
+        self.assertEqual(entry["flap_count"], 1)
+        self.assertEqual(entry["last_flap_at"], 1200.0)
+
+    def test_retention_must_exceed_cooldown_fail_loud_no_write(self):
+        self.write_decisions([decision()])
+        for retention, cooldown in ((600.0, 600.0), (599.0, 600.0),
+                                    (1.0, 600.0)):
+            with self.assertRaises(ValueError):
+                gf.scan_files(
+                    self.decisions_path, self.registry_path,
+                    now=1000.0, reopen_cooldown_seconds=cooldown,
+                    resolved_retention_seconds=retention)
+        self.assertFalse(os.path.exists(self.registry_path))
+        self.assertEqual(
+            gf.validate_resolved_retention(601.0, 600.0), 601.0)
+        self.assertEqual(gf.validate_resolved_retention(0, 600.0),
+                         0.0)
+        self.assertEqual(gf.validate_resolved_retention(None), 0.0)
+
+    def test_illegal_retention_rejected_before_write(self):
+        self.write_decisions([decision()])
+        for bad in (-1, float("nan"), float("inf"), True, "3600",
+                    gf.MAX_RESOLVED_RETENTION_S + 1):
+            with self.assertRaises(ValueError):
+                gf.scan_files(self.decisions_path, self.registry_path,
+                              now=1000.0,
+                              resolved_retention_seconds=bad)
+        self.assertFalse(os.path.exists(self.registry_path))
+        self.assertEqual(
+            gf.validate_resolved_retention(
+                gf.MAX_RESOLVED_RETENTION_S),
+            gf.MAX_RESOLVED_RETENTION_S)
+
+    def test_malformed_resolved_at_kept_fail_safe(self):
+        fp = gf.fingerprint_for(
+            "lane:lane-1", "down",
+            ["state down pauses new assignments immediately"])
+        for bad_resolved_at in (None, "long ago", True):
+            entry = {"fingerprint": fp, "subject": "lane:lane-1",
+                     "state": "down", "reason": "x",
+                     "first_seen": 0.0, "last_seen": 0.0,
+                     "seen_count": 1, "episode": 3,
+                     "status": "resolved",
+                     "resolved_at": bad_resolved_at,
+                     "diagnosis": {"status": "done", "ran_at": 0.0,
+                                   "exit_code": 0, "digest": "d"}}
+            with open(self.registry_path, "w",
+                      encoding="utf-8") as handle:
+                json.dump({"schema": gf.SCHEMA_REGISTRY,
+                           "entries": {fp: entry}}, handle)
+            summary = self.scan_ret([], now=10 ** 9)
+            self.assertEqual(summary["counts"]["pruned"], 0)
+            self.assertEqual(self.only_entry()["episode"], 3)
+
+    def test_tombstone_cap_evicts_oldest(self):
+        original = gf.MAX_TOMBSTONES
+        gf.MAX_TOMBSTONES = 2
+        try:
+            for index in range(3):
+                subject = "lane:lane-%d" % index
+                self.scan_ret([decision(subject=subject)],
+                              now=1000.0 + index)
+                self.scan_ret(self.allow(subject),
+                              now=2000.0 + index)
+                self.scan_ret([], now=2000.0 + index + 3601.0)
+            registry = self.registry()
+            self.assertEqual(len(registry["tombstones"]), 2)
+            pruned_ats = sorted(
+                t["pruned_at"]
+                for t in registry["tombstones"].values())
+            self.assertEqual(pruned_ats, [5602.0, 5603.0])
+        finally:
+            gf.MAX_TOMBSTONES = original
+
+    def test_pre_m57_registry_loads_and_malformed_tombstone_loud(self):
+        # No tombstones key: loads unchanged.
+        self.run_scan([decision()], now=1000.0)
+        self.assertNotIn("tombstones", self.registry())
+        fp = gf.fingerprint_for("lane:lane-1", "down", ["x"])
+        good = {"fingerprint": fp, "episode": 2, "flap_count": 1,
+                "last_flap_at": 10.0, "resolved_at": 20.0,
+                "pruned_at": 30.0}
+        for bad in (dict(good, episode=0), dict(good, episode="2"),
+                    dict(good, episode=True),
+                    dict(good, flap_count=-1),
+                    dict(good, pruned_at="then"),
+                    dict(good, fingerprint="other"),
+                    "not-a-dict"):
+            with open(self.registry_path, "w",
+                      encoding="utf-8") as handle:
+                json.dump({"schema": gf.SCHEMA_REGISTRY, "entries": {},
+                           "tombstones": {fp: bad}}, handle)
+            with self.assertRaises(gf.RegistryError):
+                gf.load_registry(self.registry_path)
+        with open(self.registry_path, "w", encoding="utf-8") as handle:
+            json.dump({"schema": gf.SCHEMA_REGISTRY, "entries": {},
+                       "tombstones": []}, handle)
+        with self.assertRaises(gf.RegistryError):
+            gf.load_registry(self.registry_path)
+
+    def test_cli_retention_flag_and_illegal_combo_exit_2(self):
+        self.write_decisions([decision()])
+        rc = gf.main(["scan", "--decisions", self.decisions_path,
+                      "--registry", self.registry_path,
+                      "--now", "1000",
+                      "--resolved-retention-seconds", "3600"])
+        self.assertEqual(rc, 0)
+        rc = gf.main(["scan", "--decisions", self.decisions_path,
+                      "--registry", self.registry_path,
+                      "--now", "1000",
+                      "--reopen-cooldown-seconds", "600",
+                      "--resolved-retention-seconds", "600"])
+        self.assertEqual(rc, 2)
