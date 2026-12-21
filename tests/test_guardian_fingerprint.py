@@ -892,6 +892,95 @@ class TestResolvedRetention(FingerprintCase):
         finally:
             gf.MAX_TOMBSTONES = original
 
+    def test_mixed_subjects_prune_retain_cap_evict_reappear(self):
+        # M57 slice 2 (#394): one prune scan over mixed subjects --
+        # expired resolved prune, unresolved / fresh resolved /
+        # resolved_at-missing retain, cap evicts the oldest
+        # tombstone, reappearance continues (or, after eviction,
+        # restarts) episode numbering with the hook exactly once.
+        original = gf.MAX_TOMBSTONES
+        gf.MAX_TOMBSTONES = 3
+        calls, runner = self.counting_hook()
+        try:
+            def pause(subject):
+                return decision(subject=subject)
+
+            # Old subject reaches a tombstone at episode 2.
+            self.scan_ret([pause("lane:old")], now=1000.0,
+                          cooldown=600.0, runner=runner)
+            self.scan_ret(self.allow("lane:old"), now=1060.0,
+                          cooldown=600.0, runner=runner)
+            self.scan_ret([], now=4661.0, cooldown=600.0,
+                          runner=runner)
+            self.scan_ret([pause("lane:old")], now=4700.0,
+                          cooldown=600.0, runner=runner)
+            self.scan_ret(self.allow("lane:old"), now=4760.0,
+                          cooldown=600.0, runner=runner)
+            summary = self.scan_ret([], now=8361.0, cooldown=600.0,
+                                    runner=runner)
+            self.assertEqual(summary["counts"]["tombstones_total"], 1)
+            old_tomb = next(iter(
+                self.registry()["tombstones"].values()))
+            self.assertEqual(old_tomb["episode"], 2)
+
+            expired = ["lane:exp-%d" % i for i in range(3)]
+            others = ["lane:unresolved", "lane:fresh", "lane:legacy"]
+            self.scan_ret([pause(s) for s in expired + others],
+                          now=8400.0, cooldown=600.0, runner=runner)
+            self.scan_ret(
+                [decision(subject=s, decision="allow", state="ok",
+                          reasons=()) for s in expired + ["lane:legacy"]]
+                + [pause("lane:unresolved"), pause("lane:fresh")],
+                now=8460.0, cooldown=600.0, runner=runner)
+            # Legacy entry: resolved_at missing must fail-safe retain.
+            registry = self.registry()
+            for entry in registry["entries"].values():
+                if entry["subject"] == "lane:legacy":
+                    entry["resolved_at"] = None
+            with open(self.registry_path, "w",
+                      encoding="utf-8") as handle:
+                json.dump(registry, handle)
+            self.scan_ret(
+                [decision(subject="lane:fresh", decision="allow",
+                          state="ok", reasons=()),
+                 pause("lane:unresolved")],
+                now=9000.0, cooldown=600.0, runner=runner)
+
+            # Prune scan: expired age 3601 prune (3); fresh age 3061,
+            # legacy (no resolved_at) and unresolved retain.
+            # 1 old + 3 new tombstones > cap 3: oldest (lane:old)
+            # evicted.
+            summary = self.scan_ret([pause("lane:unresolved")],
+                                    now=12061.0, cooldown=600.0,
+                                    runner=runner)
+            self.assertEqual(summary["counts"]["pruned"], 3)
+            self.assertEqual(summary["counts"]["tombstones_total"], 3)
+            registry = self.registry()
+            self.assertEqual(
+                sorted(e["subject"]
+                       for e in registry["entries"].values()),
+                ["lane:fresh", "lane:legacy", "lane:unresolved"])
+            self.assertEqual(
+                sorted(summary["pruned"]),
+                sorted(registry["tombstones"]))
+            hook_before = len(calls)
+            summary = self.scan_ret(
+                [pause(expired[0]), pause("lane:old"),
+                 pause("lane:unresolved")],
+                now=12100.0, cooldown=600.0, runner=runner)
+            self.assertEqual(summary["counts"]["new"], 2)
+            self.assertEqual(summary["counts"]["tombstones_total"], 2)
+            episodes = {e["subject"]: e["episode"]
+                        for e in self.registry()["entries"].values()}
+            self.assertEqual(episodes[expired[0]], 2)  # continued
+            self.assertEqual(episodes["lane:old"], 1)  # evicted: reset
+            self.assertEqual(len(calls) - hook_before, 2)
+            self.scan_ret([pause(expired[0]), pause("lane:old")],
+                          now=12160.0, cooldown=600.0, runner=runner)
+            self.assertEqual(len(calls) - hook_before, 2)  # no re-fire
+        finally:
+            gf.MAX_TOMBSTONES = original
+
     def test_pre_m57_registry_loads_and_malformed_tombstone_loud(self):
         # No tombstones key: loads unchanged.
         self.run_scan([decision()], now=1000.0)
