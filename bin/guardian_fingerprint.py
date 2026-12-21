@@ -99,6 +99,25 @@ Registries written before M56 (no flap fields) load unchanged;
 flap fields are filled in on demand. Malformed flap fields in an
 existing registry fail loud like any other corruption.
 
+Cross-process registry lock (M58 slice 1, #398): ``scan_files``
+holds an exclusive advisory lock on the sidecar file
+``<registry>.lock`` for the whole scan -- load, scan, the
+pre-hook ``running`` persist, hook execution and the final
+persist -- following the ``bin/openswarm`` ``_flock`` pattern
+(``fcntl.flock`` on POSIX, ``msvcrt.locking`` on Windows). Two
+concurrent scanners therefore serialize instead of losing each
+other's updates (``seen_count`` under-count) or both observing a
+``pending`` diagnosis and firing the one-shot hook twice. The
+wait is bounded (``--lock-timeout-seconds``, default 10 s): on
+timeout the scan fails loud (exit 2) and writes nothing, rather
+than proceeding unlocked or blocking a poll cycle forever. The
+lock file is created if absent and never deleted (deleting it
+would break mutual exclusion for processes already holding the
+unlinked inode); it carries no data. Single-process behaviour,
+scan output and the registry format are unchanged. A hook must
+not itself scan the same registry: it runs under the lock, so a
+nested scan would wait out its own lock timeout and fail loud.
+
 Resolved retention/GC (M57 slice 1, #393): opt-in
 ``--resolved-retention-seconds`` (default 0). With 0, behaviour is
 exactly M56: resolved entries are kept forever and no retention
@@ -138,6 +157,12 @@ contract changes; this is a new standalone entry.
 """
 
 import argparse
+import contextlib
+try:
+    import fcntl
+except ImportError:  # Windows: no fcntl; _flock() falls back to msvcrt.
+    fcntl = None
+    import msvcrt
 import hashlib
 import json
 import math
@@ -146,6 +171,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 SCHEMA_REGISTRY = "guardian-fingerprint-registry/1"
@@ -159,6 +185,9 @@ FINGERPRINT_LEN = 16
 MAX_REOPEN_COOLDOWN_S = 604800.0  # 7 days
 MAX_RESOLVED_RETENTION_S = 31536000.0  # 365 days
 MAX_TOMBSTONES = 10000
+DEFAULT_LOCK_TIMEOUT_S = 10.0
+MAX_LOCK_TIMEOUT_S = 3600.0
+LOCK_POLL_INTERVAL_S = 0.05
 MAX_HOOK_RUNS_PER_SCAN = 20
 DEFAULT_HOOK_TIMEOUT_S = 60.0
 MAX_HOOK_TIMEOUT_S = 3600.0
@@ -172,6 +201,116 @@ _WHITESPACE = re.compile(r"\s+")
 
 class RegistryError(ValueError):
     """Registry file exists but is corrupt/unreadable: fail loud."""
+
+
+class RegistryLockTimeout(RegistryError):
+    """Registry lock not acquired within the bounded wait.
+
+    Fail loud (exit 2) and write nothing: proceeding unlocked
+    would risk lost updates and a duplicate one-shot hook, and
+    blocking forever would stall the poll cycle behind a stuck
+    or crashed-but-lock-holding peer.
+    """
+
+
+if fcntl is not None:
+    LOCK_EX = fcntl.LOCK_EX
+    LOCK_NB = fcntl.LOCK_NB
+    LOCK_UN = fcntl.LOCK_UN
+else:  # pragma: no cover - exercised on Windows only
+    LOCK_EX = 0x1
+    LOCK_NB = 0x2
+    LOCK_UN = 0x4
+
+
+def _flock(target, op):
+    """Exclusive advisory lock on an open file or fd.
+
+    Mirrors ``bin/openswarm``'s ``_flock``: POSIX uses flock(2)
+    via fcntl; Windows has no flock, so msvcrt.locking on byte 0
+    is the closest equivalent. Non-blocking contention is
+    normalised to BlockingIOError on both platforms.
+    """
+    if fcntl is not None:
+        fcntl.flock(target, op)
+        return
+    fd = target if isinstance(target, int) else target.fileno()  # noqa: F821 - msvcrt imported above
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        pass
+    if op & LOCK_UN:  # pragma: no cover - Windows only
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    try:  # pragma: no cover - Windows only
+        msvcrt.locking(
+            fd, msvcrt.LK_NBLCK if op & LOCK_NB else msvcrt.LK_LOCK, 1)
+    except OSError as exc:
+        if op & LOCK_NB:
+            raise BlockingIOError(str(exc)) from exc
+        raise
+
+
+def validate_lock_timeout(value):
+    """Validated lock wait seconds or raise ValueError.
+
+    ``None`` means the default bounded wait. Illegal values
+    (negative, non-finite, non-numeric, beyond the bound) fail
+    loud; they are never silently clamped, and there is no
+    "wait forever" or "do not lock" setting.
+    """
+    if value is None:
+        return DEFAULT_LOCK_TIMEOUT_S
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value < 0 \
+            or value > MAX_LOCK_TIMEOUT_S:
+        raise ValueError(
+            "lock timeout must be a number in [0, %g] seconds"
+            % MAX_LOCK_TIMEOUT_S)
+    return float(value)
+
+
+@contextlib.contextmanager
+def registry_lock(registry_path, timeout_seconds=None):
+    """Hold the ``<registry>.lock`` sidecar lock (M58, #398).
+
+    Polls a non-blocking exclusive lock until ``timeout_seconds``
+    (default DEFAULT_LOCK_TIMEOUT_S) elapses, then raises
+    RegistryLockTimeout without having written anything. The
+    lock file is created if absent and never unlinked. The lock
+    is released on exit however the body ends; the fd is
+    non-inheritable (PEP 446) and hooks run with close_fds, so a
+    hook child cannot keep the lock alive past this process.
+    """
+    timeout = validate_lock_timeout(timeout_seconds)
+    lock_path = registry_path + ".lock"
+    directory = os.path.dirname(os.path.abspath(lock_path))
+    os.makedirs(directory, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                _flock(handle, LOCK_EX | LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RegistryLockTimeout(
+                        "fingerprint registry lock %s is held by "
+                        "another process and was not released "
+                        "within %g s; refusing to scan unlocked "
+                        "(nothing written)" % (lock_path, timeout))
+                time.sleep(min(LOCK_POLL_INTERVAL_S, remaining))
+        try:
+            yield lock_path
+        finally:
+            try:
+                _flock(handle, LOCK_UN)
+            except OSError:
+                pass  # closing the fd below releases it anyway
+    finally:
+        handle.close()
 
 
 def normalize_reason(reason):
@@ -748,8 +887,18 @@ def scan(payload, registry, now=None, hook_argv=None,
 def scan_files(decisions_path, registry_path, now=None,
                hook_argv=None, hook_timeout=None, hook_runner=None,
                reopen_cooldown_seconds=0,
-               resolved_retention_seconds=0):
+               resolved_retention_seconds=0,
+               lock_timeout_seconds=None):
     """Load decisions + registry, scan, persist registry atomically.
+
+    The whole sequence -- load, scan, the pre-hook ``running``
+    persist, hook execution and the final persist -- runs under
+    the ``<registry>.lock`` cross-process lock (M58, #398), so
+    concurrent scanners serialize: no lost updates, and the
+    one-shot hook cannot fire twice for one episode. The lock
+    wait is bounded by ``lock_timeout_seconds`` (default
+    DEFAULT_LOCK_TIMEOUT_S); on timeout RegistryLockTimeout is
+    raised and nothing is written.
 
     Raises RegistryError / ValueError / OSError without writing
     anything when either input is unreadable/corrupt or the hook
@@ -762,17 +911,20 @@ def scan_files(decisions_path, registry_path, now=None,
         reopen_cooldown_seconds)
     resolved_retention_seconds = validate_resolved_retention(
         resolved_retention_seconds, reopen_cooldown_seconds)
-    with open(decisions_path, encoding="utf-8") as handle:
-        payload = json.load(handle)
-    registry = load_registry(registry_path)
-    summary = scan(
-        payload, registry, now=now, hook_argv=hook_argv,
-        hook_timeout=hook_timeout, hook_runner=hook_runner,
-        reopen_cooldown_seconds=reopen_cooldown_seconds,
-        resolved_retention_seconds=resolved_retention_seconds,
-        persist_fn=lambda reg: atomic_write_json(registry_path, reg))
-    atomic_write_json(registry_path, registry)
-    return summary
+    lock_timeout_seconds = validate_lock_timeout(lock_timeout_seconds)
+    with registry_lock(registry_path, lock_timeout_seconds):
+        with open(decisions_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        registry = load_registry(registry_path)
+        summary = scan(
+            payload, registry, now=now, hook_argv=hook_argv,
+            hook_timeout=hook_timeout, hook_runner=hook_runner,
+            reopen_cooldown_seconds=reopen_cooldown_seconds,
+            resolved_retention_seconds=resolved_retention_seconds,
+            persist_fn=lambda reg: atomic_write_json(
+                registry_path, reg))
+        atomic_write_json(registry_path, registry)
+        return summary
 
 
 def main(argv=None):
@@ -821,6 +973,14 @@ def main(argv=None):
              "than --reopen-cooldown-seconds; illegal values exit 2"
              % MAX_RESOLVED_RETENTION_S)
     scan_cmd.add_argument(
+        "--lock-timeout-seconds", type=float,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        help="bounded wait for the <registry>.lock cross-process "
+             "lock held across the whole scan (M58); on timeout "
+             "exit 2 and write nothing rather than scan unlocked. "
+             "Default %g, max %g; illegal values exit 2"
+             % (DEFAULT_LOCK_TIMEOUT_S, MAX_LOCK_TIMEOUT_S))
+    scan_cmd.add_argument(
         "--diagnosis-timeout", type=float,
         default=DEFAULT_HOOK_TIMEOUT_S,
         help="diagnosis hook timeout seconds (default %g, max %g)"
@@ -846,7 +1006,8 @@ def main(argv=None):
             hook_timeout=args.diagnosis_timeout,
             reopen_cooldown_seconds=args.reopen_cooldown_seconds,
             resolved_retention_seconds=(
-                args.resolved_retention_seconds))
+                args.resolved_retention_seconds),
+            lock_timeout_seconds=args.lock_timeout_seconds)
     except (RegistryError, OSError, ValueError) as error:
         print("guardian_fingerprint: %s" % error, file=sys.stderr)
         return 2
