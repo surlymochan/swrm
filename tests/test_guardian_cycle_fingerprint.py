@@ -400,6 +400,148 @@ class LoopPassthroughTests(FingerprintCycleBase):
         self.assertFalse(os.path.exists(self.state))
 
 
+class HistoryLedgerTests(FingerprintCycleBase):
+    """M60 slice 1 (#408): fingerprint counts in the supervision
+    history ledger + summary aggregation."""
+
+    def history_entries(self):
+        return gc.read_history(
+            os.path.join(self.state, "history.jsonl"))
+
+    def cycle_entries(self):
+        return [e for e in self.history_entries()
+                if e["kind"] == "cycle"]
+
+    def run_supervised(self, max_cycles=3, sleep_fn=None, **kwargs):
+        kwargs.setdefault("fingerprint_registry", self.registry)
+        kwargs.setdefault("fingerprint_hook_argv", HOOK)
+        kwargs.setdefault("fingerprint_hook_runner", self.hook_runner)
+        return gc.run_supervised(
+            self.state, interval=10.0, max_cycles=max_cycles,
+            now=NOW, policy=POLICY, sample_fn=fake_sample(),
+            host_id="host-a", subjects=["resource:host-a"],
+            sleep_fn=sleep_fn or (lambda s: None), **kwargs)
+
+    def test_supervised_history_carries_counts_and_summary(self):
+        self.drain()
+        result = self.run_supervised()
+        self.assertEqual(result["status"], "ok")
+        entries = self.cycle_entries()
+        self.assertEqual(
+            [e["fingerprint_counts"]["new"] for e in entries],
+            [1, 0, 0])
+        self.assertEqual(
+            [e["fingerprint_counts"]["repeat"] for e in entries],
+            [0, 1, 1])
+        self.assertEqual(
+            [e["fingerprint_counts"]["diagnosis_done"]
+             for e in entries], [1, 0, 0])
+        self.assertEqual(
+            [e["fingerprint_counts"]["unresolved_total"]
+             for e in entries], [1, 1, 1])
+        # Compact: counts only, no episode lists in the ledger.
+        for entry in entries:
+            self.assertTrue(all(
+                isinstance(v, int)
+                for v in entry["fingerprint_counts"].values()))
+        summary = gc.summarize_history(self.history_entries())
+        self.assertEqual(summary["fingerprint"], {
+            "cycles": 3,
+            "totals": {"new": 1, "repeat": 2, "resolved": 0,
+                       "malformed": 0, "diagnosis_done": 1,
+                       "diagnosis_failed": 0,
+                       "diagnosis_skipped": 0},
+            "last_unresolved_total": 1,
+            "max_unresolved_total": 1,
+        })
+        self.assertEqual(len(self.hook_calls), 1)
+
+    def test_resolve_cycle_aggregates_and_unresolved_drops(self):
+        self.drain()
+        waits = []
+
+        def sleep_then_undrain(seconds):
+            waits.append(seconds)
+            if len(waits) == 1:
+                self.undrain()
+
+        result = self.run_supervised(sleep_fn=sleep_then_undrain)
+        self.assertEqual(result["status"], "ok")
+        summary = gc.summarize_history(self.history_entries())
+        totals = summary["fingerprint"]["totals"]
+        self.assertEqual(totals["new"], 1)
+        self.assertEqual(totals["resolved"], 1)
+        self.assertEqual(summary["fingerprint"]
+                         ["last_unresolved_total"], 0)
+        self.assertEqual(summary["fingerprint"]
+                         ["max_unresolved_total"], 1)
+
+    def test_default_supervised_history_unchanged(self):
+        self.drain()
+        result = gc.run_supervised(
+            self.state, interval=10.0, max_cycles=2, now=NOW,
+            policy=POLICY, sample_fn=fake_sample(), host_id="host-a",
+            subjects=["resource:host-a"], sleep_fn=lambda s: None)
+        self.assertEqual(result["status"], "ok")
+        for entry in self.cycle_entries():
+            self.assertNotIn("fingerprint_counts", entry)
+        summary = gc.summarize_history(self.history_entries())
+        self.assertNotIn("fingerprint", summary)
+
+    def test_failed_fingerprint_cycle_records_no_counts(self):
+        self.drain()
+        with open(self.registry, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        result = self.run_supervised(max_cycles=1)
+        self.assertEqual(result["status"], "failed")
+        entries = self.cycle_entries()
+        self.assertEqual(entries[0]["failed_stage"], "fingerprint")
+        self.assertNotIn("fingerprint_counts", entries[0])
+        summary = gc.summarize_history(self.history_entries())
+        self.assertNotIn("fingerprint", summary)
+        self.assertEqual(summary["failures_by_stage"],
+                         {"fingerprint": 1})
+
+    def test_pre_m60_ledger_summary_has_no_fingerprint_block(self):
+        entries = [
+            {"kind": "cycle", "status": "ok", "started_at": 1.0,
+             "duration_s": 0.5, "consecutive_failures": 0},
+            {"kind": "supervisor_stop", "reason": "completed"},
+        ]
+        summary = gc.summarize_history(entries)
+        self.assertNotIn("fingerprint", summary)
+        self.assertEqual(summary["cycles"], 1)
+
+    def test_malformed_counts_ignored_per_field(self):
+        entries = [
+            {"kind": "cycle", "status": "ok",
+             "fingerprint_counts": "bogus"},
+            {"kind": "cycle", "status": "ok",
+             "fingerprint_counts": {"new": "1", "repeat": True,
+                                    "resolved": -1,
+                                    "malformed": 2.5}},
+            {"kind": "cycle", "status": "ok",
+             "fingerprint_counts": {"new": 2, "repeat": "x",
+                                    "unresolved_total": 3,
+                                    "flap": 1, "pruned": 4}},
+        ]
+        summary = gc.summarize_history(entries)
+        block = summary["fingerprint"]
+        self.assertEqual(block["cycles"], 1)
+        self.assertEqual(block["totals"]["new"], 2)
+        self.assertEqual(block["totals"]["repeat"], 0)
+        self.assertEqual(block["totals"]["flap"], 1)
+        self.assertEqual(block["totals"]["pruned"], 4)
+        self.assertEqual(block["last_unresolved_total"], 3)
+
+    def test_optional_totals_absent_when_never_reported(self):
+        entries = [{"kind": "cycle", "status": "ok",
+                    "fingerprint_counts": {"new": 1}}]
+        totals = gc.summarize_history(entries)["fingerprint"]["totals"]
+        self.assertNotIn("flap", totals)
+        self.assertNotIn("pruned", totals)
+
+
 class CliEnabledTests(FingerprintCycleBase):
     def test_cli_real_hook_runs_once_across_two_cycles(self):
         self.drain()

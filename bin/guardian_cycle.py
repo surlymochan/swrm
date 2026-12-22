@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Guardian stages 12-13/18: cycle pipeline + supervision
-(M53/M54) with the opt-in fingerprint stage (M59, #402/#403).
+"""Guardian stages 12-13/18-19: cycle pipeline + supervision
+(M53/M54) with the opt-in fingerprint stage (M59, #402/#403) and
+its outcomes recorded in the supervision history ledger (M60,
+#407/#408).
 
 One bounded cycle runs the producer chain that used to be four manual
 CLI invocations, in order:
@@ -59,7 +61,12 @@ Safety semantics:
   stop it fail-closed. Every supervised cycle appends one line to
   the history ledger (``history.jsonl``, atomic append) and the
   supervisor appends a final stop record naming the reason;
-  ``--history-summary`` reads the ledger back read-only. A stop
+  ``--history-summary`` reads the ledger back read-only. When the
+  fingerprint stage ran, the cycle's history line also carries its
+  compact counts (``fingerprint_counts``, M60) and the summary
+  aggregates episode/hook totals plus last/max unresolved; ledgers
+  written before M60 (or without the stage) summarize exactly as
+  before, with no fingerprint block. A stop
   file (default ``<state-dir>/stop``, never auto-cleared) or
   SIGINT/SIGTERM stops gracefully: the current cycle finishes,
   the wait between cycles is interruptible, and no half-written
@@ -386,6 +393,88 @@ def read_history(path):
     return entries
 
 
+# Fingerprint count keys recorded per supervised cycle (M60): the
+# episode/hook outcomes of the scan summary's ``counts``. The gauge
+# ``unresolved_total`` is tracked as last/max, never summed; the
+# optional ``flap``/``pruned`` totals appear only when some cycle
+# actually reported them (cooldown/retention enabled).
+FINGERPRINT_TOTAL_KEYS = ("new", "repeat", "resolved", "malformed",
+                          "diagnosis_done", "diagnosis_failed",
+                          "diagnosis_skipped")
+FINGERPRINT_OPTIONAL_TOTAL_KEYS = ("flap", "pruned")
+
+
+def _clean_count(value):
+    """A ledger count, or None when malformed (bool/float/str/<0)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def fingerprint_counts_of(report):
+    """Compact fingerprint counts from a cycle report, or None.
+
+    Only the scan summary's integer ``counts`` are kept (bounded
+    ledger lines: no episode lists). A report without the stage --
+    default mode, or a cycle that failed before/at fingerprint --
+    yields None and its history line stays exactly as pre-M60.
+    """
+    summary = report.get("fingerprint")
+    if not isinstance(summary, dict):
+        return None
+    counts = summary.get("counts")
+    if not isinstance(counts, dict):
+        return None
+    cleaned = {}
+    for key in (FINGERPRINT_TOTAL_KEYS
+                + FINGERPRINT_OPTIONAL_TOTAL_KEYS
+                + ("unresolved_total",)):
+        value = _clean_count(counts.get(key))
+        if value is not None:
+            cleaned[key] = value
+    return cleaned or None
+
+
+def _summarize_fingerprint(cycles):
+    """Fingerprint aggregate over cycle entries, or None.
+
+    None when no entry carries ``fingerprint_counts`` so pre-M60
+    ledgers summarize byte-identically. Malformed hand-edited
+    fields are ignored per-field, never crash the readback.
+    """
+    rows = []
+    for entry in cycles:
+        counts = entry.get("fingerprint_counts")
+        if not isinstance(counts, dict):
+            continue
+        cleaned = {}
+        for key in (FINGERPRINT_TOTAL_KEYS
+                    + FINGERPRINT_OPTIONAL_TOTAL_KEYS
+                    + ("unresolved_total",)):
+            value = _clean_count(counts.get(key))
+            if value is not None:
+                cleaned[key] = value
+        if cleaned:
+            rows.append(cleaned)
+    if not rows:
+        return None
+    totals = {key: sum(row.get(key, 0) for row in rows)
+              for key in FINGERPRINT_TOTAL_KEYS}
+    for key in FINGERPRINT_OPTIONAL_TOTAL_KEYS:
+        if any(key in row for row in rows):
+            totals[key] = sum(row.get(key, 0) for row in rows)
+    unresolved = [row["unresolved_total"] for row in rows
+                  if "unresolved_total" in row]
+    return {
+        "cycles": len(rows),
+        "totals": totals,
+        "last_unresolved_total": unresolved[-1] if unresolved
+        else None,
+        "max_unresolved_total": max(unresolved) if unresolved
+        else None,
+    }
+
+
 def summarize_history(entries):
     """Aggregate readback over ledger entries (pure, no I/O)."""
     cycles = [e for e in entries if e.get("kind") == "cycle"]
@@ -395,7 +484,7 @@ def summarize_history(entries):
     for entry in failed:
         stage = entry.get("failed_stage") or "unknown"
         by_stage[stage] = by_stage.get(stage, 0) + 1
-    return {
+    summary = {
         "schema": SCHEMA_HISTORY_SUMMARY,
         "entries": len(entries),
         "cycles": len(cycles),
@@ -416,6 +505,10 @@ def summarize_history(entries):
                              if stops else None),
         "supervisor_stops": len(stops),
     }
+    fingerprint = _summarize_fingerprint(cycles)
+    if fingerprint is not None:
+        summary["fingerprint"] = fingerprint
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -1065,7 +1158,7 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                 next_wait = interval
             else:
                 next_wait = backoff_delay(consecutive, base, cap)
-            append_history(history_path, {
+            history_entry = {
                 "schema": SCHEMA_HISTORY,
                 "kind": "cycle",
                 "cycle_index": index,
@@ -1078,7 +1171,15 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                 "decision_counts": report.get("decision_counts"),
                 "consecutive_failures": consecutive,
                 "next_wait_s": next_wait,
-            })
+            }
+            # M60: fingerprint outcomes join the ledger (compact
+            # counts only) so supervision audit does not depend on
+            # the overwritten per-cycle report. Absent stage =>
+            # absent key, pre-M60 line shape unchanged.
+            fp_counts = fingerprint_counts_of(report)
+            if fp_counts is not None:
+                history_entry["fingerprint_counts"] = fp_counts
+            append_history(history_path, history_entry)
             if limit_hit:
                 stop_reason = "max_consecutive_failures"
                 break
