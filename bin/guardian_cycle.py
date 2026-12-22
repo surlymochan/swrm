@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Guardian stages 12-13/18-19: cycle pipeline + supervision
-(M53/M54) with the opt-in fingerprint stage (M59, #402/#403) and
-its outcomes recorded in the supervision history ledger (M60,
-#407/#408).
+"""Guardian stages 12-13/18-20: cycle pipeline + supervision
+(M53/M54) with the opt-in fingerprint stage (M59, #402/#403), its
+outcomes recorded in the supervision history ledger (M60,
+#407/#408), and the opt-in plan-only recovery stage (M61,
+#412/#413).
 
 One bounded cycle runs the producer chain that used to be four manual
 CLI invocations, in order:
@@ -21,10 +22,33 @@ CLI invocations, in order:
    (``guardian_fingerprint.scan_payload``, in memory, no
    intermediate file) so a ``pause_new`` failure is registered once
    per episode and the one-shot diagnosis hook can fire; then
-6. ``persist``   -- atomic state writes, snapshot last
+6. ``recovery`` (opt-in, ``--recovery-policy``) -- the M48
+   plan-only recovery planner (``guardian_recovery.plan_recovery``)
+   over the M47 timeline aggregated from the ``--recovery-ledger``
+   gate ledgers with this cycle's admission state; the bounded
+   plan lands in the report's ``recovery`` section. It executes
+   nothing: no drain is cleared, nothing is killed, and the
+   recovery executor is never invoked from here; then
+7. ``persist``   -- atomic state writes, snapshot last
 
-Without ``--fingerprint-registry`` the stage list, report keys and
-exit codes are exactly the M58 behaviour. Diagnosis hook argv,
+Without ``--fingerprint-registry`` / ``--recovery-policy`` the
+stage list, report keys and exit codes are exactly the M58
+behaviour. The recovery stage's timeline comes from gate ledgers,
+never synthesized from admission state (which carries no pause
+episodes or blocked counts); enabling it without a ledger, or
+giving ``--recovery-ledger`` / ``--recovery-prior`` /
+``--recovery-work-items`` without the policy, is a configuration
+error (exit 2) before any cycle runs. The policy / prior /
+work-item files are read inside the stage each cycle, so a corrupt
+policy or unreadable ledger fails that cycle fail-closed
+(``failed_stage`` is ``recovery``; admission state / snapshot are
+not persisted) and editing the policy between cycles takes
+effect. Actions planned earlier in the same supervised run feed
+later cycles as prior actions, so the planner cooldown suppresses
+re-planning the same fingerprint cycle after cycle; across
+processes ``--recovery-prior`` carries that ledger. When enabled,
+the report carries the plan under ``recovery`` and the stage
+counts mirror its ``counts`` plus ``truncated``. Diagnosis hook argv,
 reopen cooldown, resolved retention, registry lock timeout and
 diagnosis timeout pass through via ``--fingerprint-*`` options;
 giving any of them without the registry, or an illegal value, is a
@@ -174,6 +198,8 @@ inventory_mod = _load_sibling("guardian_inventory")
 observe_mod = _load_sibling("guardian_observe")
 admission_mod = _load_sibling("guardian_admission")
 fingerprint_mod = _load_sibling("guardian_fingerprint")
+timeline_mod = _load_sibling("guardian_timeline")
+recovery_mod = _load_sibling("guardian_recovery")
 
 
 class LockHeldError(RuntimeError):
@@ -344,6 +370,71 @@ def validate_fingerprint_config(registry=None, hook_argv=None,
 
 
 # ---------------------------------------------------------------------------
+# Recovery stage config (M61, #413): opt-in, validated up front
+# ---------------------------------------------------------------------------
+
+def validate_recovery_config(policy_path=None, ledger_paths=None,
+                             prior_path=None, work_items_path=None):
+    """Normalized recovery-stage config, or None when disabled.
+
+    ``policy_path`` (``--recovery-policy``) is the opt-in switch.
+    The planner's canonical input is the M47 timeline aggregated
+    from gate ledgers, so at least one ``--recovery-ledger`` is
+    required when enabled -- without one the timeline is empty and
+    the plan silently always empty, which is a configuration
+    error, never a quiet no-op. Giving any passthrough without
+    the policy is likewise an error. File *contents* are read
+    inside the stage each cycle (corrupt policy / unreadable
+    ledger = fail-closed cycle failure, M61 acceptance 3), so
+    only the option shape is validated here, before any cycle.
+    ``prior_actions`` accumulates this run's planned actions for
+    cross-cycle cooldown dedup.
+    """
+    ledgers = list(ledger_paths or [])
+    passthrough = {
+        "--recovery-ledger": ledgers or None,
+        "--recovery-prior": prior_path,
+        "--recovery-work-items": work_items_path,
+    }
+    if policy_path is None:
+        given = [name for name, value in passthrough.items()
+                 if value is not None]
+        if given:
+            raise ValueError(
+                "%s requires --recovery-policy: recovery options "
+                "are never silently ignored" % ", ".join(given))
+        return None
+    if not isinstance(policy_path, str) or not policy_path.strip():
+        raise ValueError("--recovery-policy must be a non-empty path")
+    if not ledgers:
+        raise ValueError(
+            "--recovery-policy requires at least one "
+            "--recovery-ledger: the recovery planner consumes the "
+            "gate-ledger timeline, and without a ledger the plan "
+            "would silently always be empty")
+    for name, value in (("--recovery-ledger", ledgers),
+                        ("--recovery-prior",
+                         [prior_path] if prior_path else []),
+                        ("--recovery-work-items",
+                         [work_items_path] if work_items_path else [])):
+        for path in value:
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError("%s must be a non-empty path" % name)
+    return {
+        "policy_path": policy_path,
+        "ledger_paths": ledgers,
+        "prior_path": prior_path,
+        "work_items_path": work_items_path,
+        "prior_actions": [],
+    }
+
+
+def _load_recovery_json(path, what):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+# ---------------------------------------------------------------------------
 # History ledger (M54): append-only jsonl, one line per cycle
 # ---------------------------------------------------------------------------
 
@@ -475,6 +566,66 @@ def _summarize_fingerprint(cycles):
     }
 
 
+# Recovery count keys recorded per supervised cycle (M61): the
+# plan's integer counts plus truncation, so the ledger answers how
+# much was planned vs held back by cooldown/budget each cycle.
+RECOVERY_COUNT_KEYS = ("candidates", "planned", "skipped",
+                       "truncated")
+
+
+def recovery_counts_of(report):
+    """Compact recovery counts from a cycle report, or None.
+
+    Only the plan's integer ``counts`` plus ``truncated`` are kept
+    (bounded ledger lines: no action lists). A report without the
+    stage -- default mode, or a cycle that failed before/at
+    recovery -- yields None and its history line stays exactly as
+    pre-M61.
+    """
+    plan = report.get("recovery")
+    if not isinstance(plan, dict):
+        return None
+    counts = plan.get("counts")
+    if not isinstance(counts, dict):
+        return None
+    cleaned = {}
+    for key in RECOVERY_COUNT_KEYS:
+        value = _clean_count(
+            plan.get("truncated") if key == "truncated"
+            else counts.get(key))
+        if value is not None:
+            cleaned[key] = value
+    return cleaned or None
+
+
+def _summarize_recovery(cycles):
+    """Recovery aggregate over cycle entries, or None.
+
+    None when no entry carries ``recovery_counts`` so pre-M61
+    ledgers summarize byte-identically. Malformed hand-edited
+    fields are ignored per-field, never crash the readback.
+    """
+    rows = []
+    for entry in cycles:
+        counts = entry.get("recovery_counts")
+        if not isinstance(counts, dict):
+            continue
+        cleaned = {}
+        for key in RECOVERY_COUNT_KEYS:
+            value = _clean_count(counts.get(key))
+            if value is not None:
+                cleaned[key] = value
+        if cleaned:
+            rows.append(cleaned)
+    if not rows:
+        return None
+    return {
+        "cycles": len(rows),
+        "totals": {key: sum(row.get(key, 0) for row in rows)
+                   for key in RECOVERY_COUNT_KEYS},
+    }
+
+
 def summarize_history(entries):
     """Aggregate readback over ledger entries (pure, no I/O)."""
     cycles = [e for e in entries if e.get("kind") == "cycle"]
@@ -508,6 +659,9 @@ def summarize_history(entries):
     fingerprint = _summarize_fingerprint(cycles)
     if fingerprint is not None:
         summary["fingerprint"] = fingerprint
+    recovery = _summarize_recovery(cycles)
+    if recovery is not None:
+        summary["recovery"] = recovery
     return summary
 
 
@@ -675,7 +829,7 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                       disk_path, cpu_window, thresholds, sources,
                       max_subjects, stage_timeout, cycle_now,
                       monotonic_fn, sample_fn, cycle_index,
-                      fingerprint=None):
+                      fingerprint=None, recovery=None):
     paths = {name: os.path.join(state_dir, name) for name in
              (SNAPSHOT_NAME, INVENTORY_NAME, OBSERVATIONS_NAME,
               ADMISSION_STATE_NAME, REPORT_NAME)}
@@ -854,7 +1008,51 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                 + fingerprint["diagnosis_timeout"])
             report["fingerprint"] = summary
 
-        # 6. Persist: only a fully successful cycle writes state,
+        # 6. Recovery (opt-in, M61): plan-only. The timeline is
+        # aggregated from the gate ledgers with this cycle's
+        # admission state (current decisions), never synthesized
+        # from admission state alone. Policy/prior/work-item files
+        # are read here, each cycle: a corrupt policy or unreadable
+        # ledger fails the cycle fail-closed before persist, so
+        # admission state/snapshot keep their previous good values
+        # and the decisions above are not polluted. Nothing is
+        # executed, no drain is cleared, the executor is not
+        # invoked. Planned actions accumulate into the run's prior
+        # list so the planner cooldown suppresses re-planning the
+        # same fingerprint in later cycles of this run.
+        if recovery is not None:
+            def do_recovery():
+                policy_doc = _load_recovery_json(
+                    recovery["policy_path"], "recovery policy")
+                prior = []
+                if recovery["prior_path"]:
+                    prior = _load_recovery_json(
+                        recovery["prior_path"], "recovery prior")
+                    if not isinstance(prior, list):
+                        raise ValueError(
+                            "recovery prior must be a JSON list")
+                prior = prior + list(recovery["prior_actions"])
+                work_items = None
+                if recovery["work_items_path"]:
+                    work_items = _load_recovery_json(
+                        recovery["work_items_path"],
+                        "recovery work items")
+                timeline = timeline_mod.build_timeline(
+                    recovery["ledger_paths"], state=admission_state)
+                plan = recovery_mod.plan_recovery(
+                    timeline, policy=policy_doc, now=cycle_now,
+                    prior_actions=prior, work_items=work_items)
+                counts = dict(plan["counts"])
+                counts["truncated"] = plan["truncated"]
+                return plan, counts
+            plan = run_stage("recovery", do_recovery)
+            report["recovery"] = plan
+            recovery["prior_actions"].extend(
+                {"fingerprint": action["fingerprint"],
+                 "planned_at": action["planned_at"]}
+                for action in plan["actions"])
+
+        # 7. Persist: only a fully successful cycle writes state,
         # snapshot last so a persist failure keeps the old snapshot.
         def do_persist():
             written = []
@@ -929,7 +1127,9 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               fingerprint_resolved_retention_seconds=None,
               fingerprint_lock_timeout_seconds=None,
               fingerprint_diagnosis_timeout=None,
-              fingerprint_hook_runner=None):
+              fingerprint_hook_runner=None,
+              recovery_policy=None, recovery_ledgers=None,
+              recovery_prior=None, recovery_work_items=None):
     """Run one cycle under the lock; returns the cycle report dict.
 
     Stage failures are reported (``status: "failed"``), not raised;
@@ -945,6 +1145,10 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
         lock_timeout_seconds=fingerprint_lock_timeout_seconds,
         diagnosis_timeout=fingerprint_diagnosis_timeout,
         hook_runner=fingerprint_hook_runner)
+    recovery = validate_recovery_config(
+        policy_path=recovery_policy, ledger_paths=recovery_ledgers,
+        prior_path=recovery_prior,
+        work_items_path=recovery_work_items)
     subjects = _prepare(state_dir, subjects, host_id)
     if drains_path is None:
         drains_path = os.path.join(state_dir, DRAINS_NAME)
@@ -959,7 +1163,7 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
             clamp_stage_timeout(stage_timeout), cycle_now,
             monotonic_fn or time.monotonic,
             sample_fn or host_sample.sample_host, cycle_index,
-            fingerprint=fingerprint)
+            fingerprint=fingerprint, recovery=recovery)
     finally:
         release_lock(lock_path, token)
 
@@ -983,8 +1187,14 @@ def _loop_context(state_dir, cycle_kwargs):
         diagnosis_timeout=cycle_kwargs.pop(
             "fingerprint_diagnosis_timeout", None),
         hook_runner=cycle_kwargs.pop("fingerprint_hook_runner", None))
+    recovery = validate_recovery_config(
+        policy_path=cycle_kwargs.pop("recovery_policy", None),
+        ledger_paths=cycle_kwargs.pop("recovery_ledgers", None),
+        prior_path=cycle_kwargs.pop("recovery_prior", None),
+        work_items_path=cycle_kwargs.pop("recovery_work_items", None))
     return {
         "fingerprint": fingerprint,
+        "recovery": recovery,
         "subjects": _prepare(state_dir,
                              cycle_kwargs.pop("subjects", None),
                              host_id),
@@ -1011,7 +1221,8 @@ def _execute_cycle(state_dir, ctx, cycle_now, index):
         kwargs.get("thresholds"), kwargs.get("sources"),
         kwargs.get("max_subjects", inventory_mod.MAX_SUBJECTS),
         ctx["stage_timeout"], cycle_now, ctx["monotonic_fn"],
-        ctx["sample_fn"], index, fingerprint=ctx["fingerprint"])
+        ctx["sample_fn"], index, fingerprint=ctx["fingerprint"],
+        recovery=ctx["recovery"])
 
 
 def _base_now(now, now_fn):
@@ -1179,6 +1390,11 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
             fp_counts = fingerprint_counts_of(report)
             if fp_counts is not None:
                 history_entry["fingerprint_counts"] = fp_counts
+            # M61: same for the plan-only recovery stage (compact
+            # counts only). Absent stage => absent key.
+            rec_counts = recovery_counts_of(report)
+            if rec_counts is not None:
+                history_entry["recovery_counts"] = rec_counts
             append_history(history_path, history_entry)
             if limit_hit:
                 stop_reason = "max_consecutive_failures"
@@ -1250,9 +1466,10 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
     parser = argparse.ArgumentParser(
         prog="guardian_cycle",
         description="Guardian cycle pipeline + supervision "
-                    "(M53/M54, fingerprint stage M59): sample -> "
-                    "inventory -> observe -> admission -> "
-                    "[fingerprint] -> persist, bounded, "
+                    "(M53/M54, fingerprint M59, recovery M61): "
+                    "sample -> inventory -> observe -> admission "
+                    "-> [fingerprint] -> [recovery] -> persist, "
+                    "bounded, "
                     "lock-guarded, atomic, fail-closed. "
                     "--loop supervises continuously "
                     "with backoff + history ledger. Exit 0 ok or "
@@ -1365,6 +1582,32 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                              "(default %g); requires "
                              "--fingerprint-registry"
                              % fingerprint_mod.DEFAULT_HOOK_TIMEOUT_S)
+    parser.add_argument("--recovery-policy",
+                        help="opt-in recovery stage (M61): recovery "
+                             "policy JSON path for the plan-only "
+                             "planner; each cycle plans bounded "
+                             "recovery actions into the report "
+                             "after admission (and fingerprint), "
+                             "before persist. Executes nothing, "
+                             "never clears drains. A corrupt policy "
+                             "fails the cycle and keeps the "
+                             "previous admission state/snapshot. "
+                             "Unset: no recovery stage, behaviour "
+                             "unchanged")
+    parser.add_argument("--recovery-ledger", action="append",
+                        default=[],
+                        help="gate ledger JSONL for the recovery "
+                             "timeline (repeatable; at least one "
+                             "required with --recovery-policy)")
+    parser.add_argument("--recovery-prior",
+                        help="prior planned/executed actions JSON "
+                             "list for recovery cooldown dedup "
+                             "across runs; requires "
+                             "--recovery-policy")
+    parser.add_argument("--recovery-work-items",
+                        help="work items JSON list with "
+                             "submission_state for the recovery "
+                             "planner; requires --recovery-policy")
     parser.add_argument("--now", type=float,
                         help="epoch seconds override for cycle 0 "
                              "(testing/replay)")
@@ -1421,6 +1664,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             args.fingerprint_resolved_retention_seconds,
             lock_timeout_seconds=args.fingerprint_lock_timeout_seconds,
             diagnosis_timeout=args.fingerprint_diagnosis_timeout)
+        validate_recovery_config(
+            policy_path=args.recovery_policy,
+            ledger_paths=args.recovery_ledger,
+            prior_path=args.recovery_prior,
+            work_items_path=args.recovery_work_items)
     except ValueError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
         return 2
@@ -1463,7 +1711,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         args.fingerprint_resolved_retention_seconds,
         fingerprint_lock_timeout_seconds=
         args.fingerprint_lock_timeout_seconds,
-        fingerprint_diagnosis_timeout=args.fingerprint_diagnosis_timeout)
+        fingerprint_diagnosis_timeout=args.fingerprint_diagnosis_timeout,
+        recovery_policy=args.recovery_policy,
+        recovery_ledgers=args.recovery_ledger,
+        recovery_prior=args.recovery_prior,
+        recovery_work_items=args.recovery_work_items)
     try:
         if args.loop:
             stop_flag = {"requested": False}
