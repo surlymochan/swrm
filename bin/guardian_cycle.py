@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Guardian stages 12-13: cycle pipeline + supervision (M53/M54).
+"""Guardian stages 12-13/18: cycle pipeline + supervision
+(M53/M54) with the opt-in fingerprint stage (M59, #402/#403).
 
 One bounded cycle runs the producer chain that used to be four manual
 CLI invocations, in order:
@@ -13,6 +14,28 @@ CLI invocations, in order:
    manual drains read-only
 4. ``admission`` -- one decision per configured subject
    (``guardian_admission``), threading the persisted admission state
+5. ``fingerprint`` (opt-in, ``--fingerprint-registry``) -- this
+   cycle's decisions feed the M55-M58 failure fingerprint registry
+   (``guardian_fingerprint.scan_payload``, in memory, no
+   intermediate file) so a ``pause_new`` failure is registered once
+   per episode and the one-shot diagnosis hook can fire; then
+6. ``persist``   -- atomic state writes, snapshot last
+
+Without ``--fingerprint-registry`` the stage list, report keys and
+exit codes are exactly the M58 behaviour. Diagnosis hook argv,
+reopen cooldown, resolved retention, registry lock timeout and
+diagnosis timeout pass through via ``--fingerprint-*`` options;
+giving any of them without the registry, or an illegal value, is a
+configuration error (exit 2) detected before any cycle runs. A
+fingerprint-stage runtime failure (corrupt registry, lock timeout)
+fails the cycle fail-closed like any other stage: ``failed_stage``
+is ``fingerprint``, the report is written, and admission state /
+snapshot are not persisted. The stage's timeout budget is
+``stage_timeout + lock timeout + diagnosis timeout`` so a
+legitimately long diagnosis hook is not killed by the plain
+per-stage budget; every other stage keeps ``stage_timeout``. When
+enabled, the report carries the scan summary under ``fingerprint``
+and the stage counts mirror its ``counts``.
 
 State directory layout (``--state-dir``)::
 
@@ -143,6 +166,7 @@ host_sample = _load_sibling("guardian_host_sample")
 inventory_mod = _load_sibling("guardian_inventory")
 observe_mod = _load_sibling("guardian_observe")
 admission_mod = _load_sibling("guardian_admission")
+fingerprint_mod = _load_sibling("guardian_fingerprint")
 
 
 class LockHeldError(RuntimeError):
@@ -249,6 +273,67 @@ def validate_subjects(subjects):
     if len(valid) > MAX_SUBJECTS:
         raise ValueError("too many subjects (max %d)" % MAX_SUBJECTS)
     return valid
+
+
+# ---------------------------------------------------------------------------
+# Fingerprint stage config (M59, #403): opt-in, validated up front
+# ---------------------------------------------------------------------------
+
+def validate_fingerprint_config(registry=None, hook_argv=None,
+                                reopen_cooldown_seconds=None,
+                                resolved_retention_seconds=None,
+                                lock_timeout_seconds=None,
+                                diagnosis_timeout=None,
+                                hook_runner=None):
+    """Normalized fingerprint-stage config, or None when disabled.
+
+    ``registry`` (the ``--fingerprint-registry`` path) is the opt-in
+    switch. Every other option is a passthrough to
+    ``guardian_fingerprint.scan_payload``; giving any of them
+    without a registry is a configuration error, never silently
+    ignored. Values are validated with the fingerprint module's own
+    validators (illegal values raise ValueError). This runs before
+    any cycle starts, so a configuration error cannot surface only
+    after admission; registry corruption / lock timeout remain
+    runtime stage failures (fail-closed). ``hook_runner`` is a
+    test-injection passthrough and is not CLI-exposed.
+    """
+    passthrough = {
+        "--fingerprint-hook-json": hook_argv,
+        "--fingerprint-reopen-cooldown-seconds":
+            reopen_cooldown_seconds,
+        "--fingerprint-resolved-retention-seconds":
+            resolved_retention_seconds,
+        "--fingerprint-lock-timeout-seconds": lock_timeout_seconds,
+        "--fingerprint-diagnosis-timeout": diagnosis_timeout,
+    }
+    if registry is None:
+        given = [name for name, value in passthrough.items()
+                 if value is not None]
+        if given:
+            raise ValueError(
+                "%s requires --fingerprint-registry: fingerprint "
+                "options are never silently ignored"
+                % ", ".join(given))
+        return None
+    if not isinstance(registry, str) or not registry.strip():
+        raise ValueError(
+            "--fingerprint-registry must be a non-empty path")
+    cooldown = fingerprint_mod.validate_reopen_cooldown(
+        reopen_cooldown_seconds)
+    return {
+        "registry": registry,
+        "hook_argv": fingerprint_mod.validate_hook_argv(hook_argv),
+        "reopen_cooldown_seconds": cooldown,
+        "resolved_retention_seconds":
+            fingerprint_mod.validate_resolved_retention(
+                resolved_retention_seconds, cooldown),
+        "lock_timeout_seconds": fingerprint_mod.validate_lock_timeout(
+            lock_timeout_seconds),
+        "diagnosis_timeout": fingerprint_mod.clamp_hook_timeout(
+            diagnosis_timeout),
+        "hook_runner": hook_runner,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +581,8 @@ def _load_admission_state(path):
 def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                       disk_path, cpu_window, thresholds, sources,
                       max_subjects, stage_timeout, cycle_now,
-                      monotonic_fn, sample_fn, cycle_index):
+                      monotonic_fn, sample_fn, cycle_index,
+                      fingerprint=None):
     paths = {name: os.path.join(state_dir, name) for name in
              (SNAPSHOT_NAME, INVENTORY_NAME, OBSERVATIONS_NAME,
               ADMISSION_STATE_NAME, REPORT_NAME)}
@@ -517,7 +603,11 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
     }
     started_mono = monotonic_fn()
 
-    def run_stage(name, fn):
+    def run_stage(name, fn, timeout=None):
+        # ``timeout`` overrides the per-stage budget for this stage
+        # only (the fingerprint stage adds its lock + diagnosis
+        # budgets, M59); the default is the plain stage timeout.
+        budget = stage_timeout if timeout is None else timeout
         stage = {"name": name, "status": "failed", "duration_s": None,
                  "counts": {}}
         stages.append(stage)
@@ -530,10 +620,10 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
             raise
         stage["duration_s"] = round(monotonic_fn() - stage_start, 6)
         stage["counts"] = counts
-        if stage["duration_s"] > stage_timeout:
+        if stage["duration_s"] > budget:
             error = StageTimeoutError(
                 "stage %s took %.3fs, exceeding --stage-timeout %.3fs"
-                % (name, stage["duration_s"], stage_timeout))
+                % (name, stage["duration_s"], budget))
             stage["error"] = _error_text(error)
             raise error
         stage["status"] = "ok"
@@ -643,7 +733,35 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
             report["decision_counts"][decision["decision"]] = \
                 report["decision_counts"].get(decision["decision"], 0) + 1
 
-        # 5. Persist: only a fully successful cycle writes state,
+        # 5. Fingerprint (opt-in, M59): this cycle's decisions feed
+        # the registry in memory. A failure here (corrupt registry,
+        # lock timeout, stage-budget overrun) fails the cycle
+        # fail-closed before persist, so admission state/snapshot
+        # keep their previous good values. The budget adds the
+        # bounded lock wait and the diagnosis-hook timeout on top
+        # of the plain stage timeout.
+        if fingerprint is not None:
+            def do_fingerprint():
+                summary = fingerprint_mod.scan_payload(
+                    decisions, fingerprint["registry"], now=cycle_now,
+                    hook_argv=fingerprint["hook_argv"],
+                    hook_timeout=fingerprint["diagnosis_timeout"],
+                    hook_runner=fingerprint["hook_runner"],
+                    reopen_cooldown_seconds=
+                    fingerprint["reopen_cooldown_seconds"],
+                    resolved_retention_seconds=
+                    fingerprint["resolved_retention_seconds"],
+                    lock_timeout_seconds=
+                    fingerprint["lock_timeout_seconds"])
+                return summary, summary["counts"]
+            summary = run_stage(
+                "fingerprint", do_fingerprint,
+                timeout=stage_timeout
+                + fingerprint["lock_timeout_seconds"]
+                + fingerprint["diagnosis_timeout"])
+            report["fingerprint"] = summary
+
+        # 6. Persist: only a fully successful cycle writes state,
         # snapshot last so a persist failure keeps the old snapshot.
         def do_persist():
             written = []
@@ -712,12 +830,28 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               max_subjects=inventory_mod.MAX_SUBJECTS,
               stage_timeout=DEFAULT_STAGE_TIMEOUT_S, now=None,
               now_fn=None, monotonic_fn=None, sample_fn=None,
-              pid_alive_fn=None, cycle_index=0):
+              pid_alive_fn=None, cycle_index=0,
+              fingerprint_registry=None, fingerprint_hook_argv=None,
+              fingerprint_reopen_cooldown_seconds=None,
+              fingerprint_resolved_retention_seconds=None,
+              fingerprint_lock_timeout_seconds=None,
+              fingerprint_diagnosis_timeout=None,
+              fingerprint_hook_runner=None):
     """Run one cycle under the lock; returns the cycle report dict.
 
     Stage failures are reported (``status: "failed"``), not raised;
-    :class:`LockHeldError` and subject validation errors raise.
+    :class:`LockHeldError`, subject validation errors and
+    fingerprint configuration errors raise (the last before any
+    cycle work, M59).
     """
+    fingerprint = validate_fingerprint_config(
+        registry=fingerprint_registry, hook_argv=fingerprint_hook_argv,
+        reopen_cooldown_seconds=fingerprint_reopen_cooldown_seconds,
+        resolved_retention_seconds=
+        fingerprint_resolved_retention_seconds,
+        lock_timeout_seconds=fingerprint_lock_timeout_seconds,
+        diagnosis_timeout=fingerprint_diagnosis_timeout,
+        hook_runner=fingerprint_hook_runner)
     subjects = _prepare(state_dir, subjects, host_id)
     if drains_path is None:
         drains_path = os.path.join(state_dir, DRAINS_NAME)
@@ -731,7 +865,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
             cpu_window, thresholds, sources, max_subjects,
             clamp_stage_timeout(stage_timeout), cycle_now,
             monotonic_fn or time.monotonic,
-            sample_fn or host_sample.sample_host, cycle_index)
+            sample_fn or host_sample.sample_host, cycle_index,
+            fingerprint=fingerprint)
     finally:
         release_lock(lock_path, token)
 
@@ -740,7 +875,23 @@ def _loop_context(state_dir, cycle_kwargs):
     """Shared per-loop setup for run_cycles / run_supervised."""
     cycle_kwargs = dict(cycle_kwargs)
     host_id = cycle_kwargs.get("host_id", "local-host")
+    # Fingerprint config is validated before the state dir is
+    # prepared or the lock taken: a configuration error must not
+    # surface only after the first cycle's admission (M59).
+    fingerprint = validate_fingerprint_config(
+        registry=cycle_kwargs.pop("fingerprint_registry", None),
+        hook_argv=cycle_kwargs.pop("fingerprint_hook_argv", None),
+        reopen_cooldown_seconds=cycle_kwargs.pop(
+            "fingerprint_reopen_cooldown_seconds", None),
+        resolved_retention_seconds=cycle_kwargs.pop(
+            "fingerprint_resolved_retention_seconds", None),
+        lock_timeout_seconds=cycle_kwargs.pop(
+            "fingerprint_lock_timeout_seconds", None),
+        diagnosis_timeout=cycle_kwargs.pop(
+            "fingerprint_diagnosis_timeout", None),
+        hook_runner=cycle_kwargs.pop("fingerprint_hook_runner", None))
     return {
+        "fingerprint": fingerprint,
         "subjects": _prepare(state_dir,
                              cycle_kwargs.pop("subjects", None),
                              host_id),
@@ -767,7 +918,7 @@ def _execute_cycle(state_dir, ctx, cycle_now, index):
         kwargs.get("thresholds"), kwargs.get("sources"),
         kwargs.get("max_subjects", inventory_mod.MAX_SUBJECTS),
         ctx["stage_timeout"], cycle_now, ctx["monotonic_fn"],
-        ctx["sample_fn"], index)
+        ctx["sample_fn"], index, fingerprint=ctx["fingerprint"])
 
 
 def _base_now(now, now_fn):
@@ -998,9 +1149,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
     parser = argparse.ArgumentParser(
         prog="guardian_cycle",
         description="Guardian cycle pipeline + supervision "
-                    "(M53/M54): sample -> inventory -> observe -> "
-                    "admission, bounded, lock-guarded, atomic, "
-                    "fail-closed. --loop supervises continuously "
+                    "(M53/M54, fingerprint stage M59): sample -> "
+                    "inventory -> observe -> admission -> "
+                    "[fingerprint] -> persist, bounded, "
+                    "lock-guarded, atomic, fail-closed. "
+                    "--loop supervises continuously "
                     "with backoff + history ledger. Exit 0 ok or "
                     "graceful stop (pause_new is a valid outcome), "
                     "1 failure, 2 usage/config error, 4 lock held.")
@@ -1075,6 +1228,42 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                         default=inventory_mod.MAX_SUBJECTS,
                         help="inventory subject cap (clamped to %d)"
                              % inventory_mod.MAX_SUBJECTS)
+    parser.add_argument("--fingerprint-registry",
+                        help="opt-in fingerprint stage (M59): failure "
+                             "fingerprint registry JSON path; each "
+                             "cycle's decisions are scanned into it "
+                             "after admission, before persist "
+                             "(created if absent, never silently "
+                             "rebuilt if corrupt; a scan failure "
+                             "fails the cycle and keeps the previous "
+                             "admission state/snapshot). Unset: no "
+                             "fingerprint stage, behaviour unchanged")
+    parser.add_argument("--fingerprint-hook-json",
+                        help='one-shot diagnosis hook as a JSON argv '
+                             'list, e.g. \'["/path/to/hook", '
+                             '"{fingerprint}"]\'; requires '
+                             '--fingerprint-registry')
+    parser.add_argument("--fingerprint-reopen-cooldown-seconds",
+                        type=float,
+                        help="fingerprint flap damping window "
+                             "seconds (default 0 = off); requires "
+                             "--fingerprint-registry")
+    parser.add_argument("--fingerprint-resolved-retention-seconds",
+                        type=float,
+                        help="fingerprint resolved-entry retention "
+                             "seconds (default 0 = keep forever); "
+                             "requires --fingerprint-registry")
+    parser.add_argument("--fingerprint-lock-timeout-seconds",
+                        type=float,
+                        help="bounded wait for the fingerprint "
+                             "registry lock (default %g); requires "
+                             "--fingerprint-registry"
+                             % fingerprint_mod.DEFAULT_LOCK_TIMEOUT_S)
+    parser.add_argument("--fingerprint-diagnosis-timeout", type=float,
+                        help="diagnosis hook timeout seconds "
+                             "(default %g); requires "
+                             "--fingerprint-registry"
+                             % fingerprint_mod.DEFAULT_HOOK_TIMEOUT_S)
     parser.add_argument("--now", type=float,
                         help="epoch seconds override for cycle 0 "
                              "(testing/replay)")
@@ -1110,6 +1299,27 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                                         args.max_cycles,
                                         loop=args.loop)
         subjects = validate_subjects(args.subject)
+        # Fingerprint config errors (passthrough without registry,
+        # illegal hook/cooldown/retention/timeouts) exit 2 before
+        # any cycle runs (M59); registry corruption and lock
+        # timeout stay runtime stage failures.
+        fingerprint_hook_argv = None
+        if args.fingerprint_hook_json is not None:
+            fingerprint_hook_argv = fingerprint_mod.validate_hook_argv(
+                json.loads(args.fingerprint_hook_json))
+            if fingerprint_hook_argv is None:
+                raise ValueError(
+                    "--fingerprint-hook-json must be a JSON argv "
+                    "list, not null")
+        validate_fingerprint_config(
+            registry=args.fingerprint_registry,
+            hook_argv=fingerprint_hook_argv,
+            reopen_cooldown_seconds=
+            args.fingerprint_reopen_cooldown_seconds,
+            resolved_retention_seconds=
+            args.fingerprint_resolved_retention_seconds,
+            lock_timeout_seconds=args.fingerprint_lock_timeout_seconds,
+            diagnosis_timeout=args.fingerprint_diagnosis_timeout)
     except ValueError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
         return 2
@@ -1143,7 +1353,16 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         max_subjects=args.max_subjects,
         stage_timeout=args.stage_timeout,
         monotonic_fn=monotonic_fn, sample_fn=sample_fn,
-        pid_alive_fn=pid_alive_fn)
+        pid_alive_fn=pid_alive_fn,
+        fingerprint_registry=args.fingerprint_registry,
+        fingerprint_hook_argv=fingerprint_hook_argv,
+        fingerprint_reopen_cooldown_seconds=
+        args.fingerprint_reopen_cooldown_seconds,
+        fingerprint_resolved_retention_seconds=
+        args.fingerprint_resolved_retention_seconds,
+        fingerprint_lock_timeout_seconds=
+        args.fingerprint_lock_timeout_seconds,
+        fingerprint_diagnosis_timeout=args.fingerprint_diagnosis_timeout)
     try:
         if args.loop:
             stop_flag = {"requested": False}
