@@ -147,6 +147,13 @@ the registry file stays bounded. Registries written before M57
 (no ``tombstones`` key) load unchanged; malformed tombstones fail
 loud like any other corruption.
 
+Cycle wiring (M59 slice 1, #403): ``scan_payload`` is the
+``scan_files`` core over an in-memory decisions payload (validate
+-> registry lock -> load -> scan -> atomic persist), so
+``guardian_cycle`` can feed the current cycle's decisions directly
+from its opt-in fingerprint stage; ``scan_files`` reads the
+decisions file and delegates, behaviour unchanged.
+
 Exit codes: 0 scan completed (pause_new entries are a valid
 outcome), 2 usage error / unreadable or corrupt decisions or
 registry file.
@@ -884,26 +891,30 @@ def scan(payload, registry, now=None, hook_argv=None,
     return summary
 
 
-def scan_files(decisions_path, registry_path, now=None,
-               hook_argv=None, hook_timeout=None, hook_runner=None,
-               reopen_cooldown_seconds=0,
-               resolved_retention_seconds=0,
-               lock_timeout_seconds=None):
-    """Load decisions + registry, scan, persist registry atomically.
+def scan_payload(payload, registry_path, now=None,
+                 hook_argv=None, hook_timeout=None, hook_runner=None,
+                 reopen_cooldown_seconds=0,
+                 resolved_retention_seconds=0,
+                 lock_timeout_seconds=None):
+    """Scan an in-memory decisions payload against the registry.
 
-    The whole sequence -- load, scan, the pre-hook ``running``
-    persist, hook execution and the final persist -- runs under
-    the ``<registry>.lock`` cross-process lock (M58, #398), so
-    concurrent scanners serialize: no lost updates, and the
-    one-shot hook cannot fire twice for one episode. The lock
-    wait is bounded by ``lock_timeout_seconds`` (default
-    DEFAULT_LOCK_TIMEOUT_S); on timeout RegistryLockTimeout is
-    raised and nothing is written.
+    This is the ``scan_files`` core without the decisions file
+    (M59, #402/#403): ``guardian_cycle`` feeds the current cycle's
+    decisions list directly, no intermediate file. Configuration is
+    validated first; then the whole sequence -- registry load,
+    scan, the pre-hook ``running`` persist, hook execution and the
+    final persist -- runs under the ``<registry>.lock``
+    cross-process lock (M58, #398), so concurrent scanners
+    serialize: no lost updates, and the one-shot hook cannot fire
+    twice for one episode. The lock wait is bounded by
+    ``lock_timeout_seconds`` (default DEFAULT_LOCK_TIMEOUT_S); on
+    timeout RegistryLockTimeout is raised and nothing is written.
 
     Raises RegistryError / ValueError / OSError without writing
-    anything when either input is unreadable/corrupt or the hook
+    anything when the registry is unreadable/corrupt or the hook
     configuration is invalid. Hook failure/timeout never prevents
     the registry from persisting and never changes the outcome.
+    Returns the scan summary dict.
     """
     hook_argv = validate_hook_argv(hook_argv)
     hook_timeout = clamp_hook_timeout(hook_timeout)
@@ -913,8 +924,6 @@ def scan_files(decisions_path, registry_path, now=None,
         resolved_retention_seconds, reopen_cooldown_seconds)
     lock_timeout_seconds = validate_lock_timeout(lock_timeout_seconds)
     with registry_lock(registry_path, lock_timeout_seconds):
-        with open(decisions_path, encoding="utf-8") as handle:
-            payload = json.load(handle)
         registry = load_registry(registry_path)
         summary = scan(
             payload, registry, now=now, hook_argv=hook_argv,
@@ -925,6 +934,40 @@ def scan_files(decisions_path, registry_path, now=None,
                 registry_path, reg))
         atomic_write_json(registry_path, registry)
         return summary
+
+
+def scan_files(decisions_path, registry_path, now=None,
+               hook_argv=None, hook_timeout=None, hook_runner=None,
+               reopen_cooldown_seconds=0,
+               resolved_retention_seconds=0,
+               lock_timeout_seconds=None):
+    """Load decisions + registry, scan, persist registry atomically.
+
+    Reads the decisions file and delegates to :func:`scan_payload`
+    (M59, #403); external behaviour and exceptions are unchanged:
+    configuration is validated before either file is touched, an
+    unreadable/corrupt decisions file raises OSError / ValueError
+    without writing anything, and the scan itself runs under the
+    ``<registry>.lock`` cross-process lock with the bounded wait
+    described there.
+    """
+    # Validate first, exactly as before the scan_payload split, so
+    # a configuration error still wins over a decisions-file error.
+    hook_argv = validate_hook_argv(hook_argv)
+    hook_timeout = clamp_hook_timeout(hook_timeout)
+    reopen_cooldown_seconds = validate_reopen_cooldown(
+        reopen_cooldown_seconds)
+    resolved_retention_seconds = validate_resolved_retention(
+        resolved_retention_seconds, reopen_cooldown_seconds)
+    lock_timeout_seconds = validate_lock_timeout(lock_timeout_seconds)
+    with open(decisions_path, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    return scan_payload(
+        payload, registry_path, now=now, hook_argv=hook_argv,
+        hook_timeout=hook_timeout, hook_runner=hook_runner,
+        reopen_cooldown_seconds=reopen_cooldown_seconds,
+        resolved_retention_seconds=resolved_retention_seconds,
+        lock_timeout_seconds=lock_timeout_seconds)
 
 
 def main(argv=None):
