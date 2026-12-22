@@ -57,11 +57,16 @@ MAX_SUBJECTS = 1000
 MAX_WORK_ITEMS = 10000
 MAX_PRIOR_ACTIONS = 10000
 
+MAX_PLAN_AGE_S = 86400
+
 DEFAULT_POLICY = {
     "max_actions": 5,
     "cooldown_s": 900,
     "per_subject_cap": 2,
     "allowed_actions": list(ACTIONS),
+    # M62: executor refuses plans older than this; a stale plan was
+    # minted against a timeline that may no longer hold.
+    "max_plan_age_s": 900,
 }
 
 
@@ -96,6 +101,14 @@ def merge_policy(policy):
         if value is None or value < 0:
             raise ValueError("policy cooldown_s must be a number >= 0")
         merged["cooldown_s"] = value
+    if "max_plan_age_s" in policy:
+        value = _num(policy["max_plan_age_s"])
+        if value is None or value <= 0 or value > MAX_PLAN_AGE_S \
+                or value != value or value in (float("inf"),):
+            raise ValueError(
+                "policy max_plan_age_s must be a finite number in "
+                "(0, %d]" % MAX_PLAN_AGE_S)
+        merged["max_plan_age_s"] = value
     if "allowed_actions" in policy:
         allowed = policy["allowed_actions"]
         if not isinstance(allowed, list) or not allowed or \

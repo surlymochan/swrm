@@ -264,6 +264,68 @@ class RecoveryExecTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(self.read_ledger()), 1)
 
+    # M62 plan freshness gate
+    def test_stale_plan_rejected_and_recorded(self):
+        plan = plan_with([reschedule()])
+        plan["generated_at"] = NOW - 901
+        outcome = executor.execute_plan(
+            plan, policy=policy(), ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["executed"], 0)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        self.assertIn("stale plan", outcome["results"][0]["reason"])
+        rows = self.read_ledger()
+        self.assertEqual(rows[0]["result"], "rejected")
+
+    def test_stale_plan_dry_run_rejected_no_ledger(self):
+        plan = plan_with([reschedule()])
+        plan["generated_at"] = NOW - 100000
+        outcome = executor.execute_plan(
+            plan, policy=policy(), ledger_path=self.ledger,
+            dry_run=True, now=NOW)
+        self.assertEqual(outcome["counts"]["would_execute"], 0)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        self.assertFalse(os.path.exists(self.ledger))
+
+    def test_future_and_malformed_generated_at_rejected(self):
+        for bad in (NOW + 3600, None, "soon", float("inf"), True):
+            plan = plan_with([reschedule()])
+            plan["generated_at"] = bad
+            outcome = executor.execute_plan(
+                plan, policy=policy(), ledger_path=self.ledger,
+                dry_run=True, now=NOW)
+            self.assertEqual(outcome["counts"]["rejected"], 1, bad)
+            self.assertEqual(outcome["counts"]["would_execute"], 0, bad)
+
+    def test_small_future_skew_and_boundary_age_ok(self):
+        for generated in (NOW + 30, NOW - 900):
+            plan = plan_with([reschedule()])
+            plan["generated_at"] = generated
+            outcome = executor.execute_plan(
+                plan, policy=policy(), ledger_path=self.ledger,
+                dry_run=True, now=NOW)
+            self.assertEqual(outcome["counts"]["would_execute"], 1,
+                             generated)
+
+    def test_empty_stale_plan_not_rejected(self):
+        plan = plan_with([])
+        plan["generated_at"] = NOW - 100000
+        outcome = executor.execute_plan(
+            plan, policy=policy(), ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["rejected"], 0)
+
+    def test_max_plan_age_policy_override_and_validation(self):
+        plan = plan_with([reschedule()])
+        plan["generated_at"] = NOW - 5000
+        outcome = executor.execute_plan(
+            plan, policy=policy(max_plan_age_s=7200),
+            ledger_path=self.ledger, dry_run=True, now=NOW)
+        self.assertEqual(outcome["counts"]["would_execute"], 1)
+        for bad in (0, -1, 86401, "900", float("nan")):
+            with self.assertRaises(ValueError):
+                planner.merge_policy({"max_plan_age_s": bad})
+        self.assertEqual(
+            planner.merge_policy({})["max_plan_age_s"], 900)
+
 
 if __name__ == "__main__":
     unittest.main()
