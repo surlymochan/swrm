@@ -27,6 +27,11 @@ Hard guardrails:
   substituted as data inside one argv element, so shell metacharacters
   in a subject or work-item id can never inject a command.
 - Per-action timeout; a timeout is a recorded failure, not a retry.
+- Plan freshness (M62): a plan whose ``generated_at`` is missing,
+  non-numeric, non-finite, more than 60s in the future, or older
+  than policy ``max_plan_age_s`` (default 900) is stale -- every
+  action is rejected and recorded, nothing executes. The timeline
+  a stale plan was minted against may no longer hold.
 
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
@@ -37,6 +42,7 @@ import argparse
 import json
 import os
 import re
+import math
 import subprocess
 import sys
 import time
@@ -50,6 +56,7 @@ MAX_PLAN_ACTIONS = 1000
 MAX_TIMEOUT_S = 3600
 DEFAULT_TIMEOUT_S = 60
 TAIL_CHARS = 500
+MAX_FUTURE_SKEW_S = 60
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _ALLOWED_PLACEHOLDERS = ("subject", "work_item")
 
@@ -131,6 +138,31 @@ def _ledger_prior(ledger_path):
     return latest
 
 
+def _plan_freshness_rejection(plan, bounds, now):
+    """Reason string when the plan is stale, else None (M62).
+
+    Empty plans are never stale: nothing would execute anyway.
+    """
+    if not plan.get("actions"):
+        return None
+    generated = plan.get("generated_at")
+    if isinstance(generated, bool) or \
+            not isinstance(generated, (int, float)) or \
+            not math.isfinite(generated):
+        return ("plan generated_at missing or malformed (%r); "
+                "freshness cannot be verified, nothing executes"
+                % (generated,))
+    age = now - float(generated)
+    if age < -MAX_FUTURE_SKEW_S:
+        return ("plan generated_at %.0fs in the future (skew bound "
+                "%ds); nothing executes" % (-age, MAX_FUTURE_SKEW_S))
+    if age > bounds["max_plan_age_s"]:
+        return ("plan is %.0fs old, beyond max_plan_age_s %.0fs; "
+                "stale plan, nothing executes"
+                % (age, bounds["max_plan_age_s"]))
+    return None
+
+
 def _substitute(argv, subject, work_item):
     return [part.replace("{subject}", subject)
                 .replace("{work_item}", work_item or "")
@@ -175,6 +207,7 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             "execution requires a recovery ledger path (--ledger); "
             "use --dry-run to validate without executing")
     prior = _ledger_prior(ledger_path)
+    stale_reason = _plan_freshness_rejection(plan, bounds, now)
 
     results = []
     per_subject = {}
@@ -198,6 +231,12 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             record["reason"] = reason
             results.append(record)
 
+        if stale_reason is not None:
+            reject(stale_reason)
+            continue
+        if stale_reason is not None:
+            reject(stale_reason)
+            continue
         if action not in planner.ACTIONS:
             reject("unknown or kill-class action %r; never executed"
                    % (action,))
