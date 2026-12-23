@@ -26,9 +26,15 @@ CLI invocations, in order:
    plan-only recovery planner (``guardian_recovery.plan_recovery``)
    over the M47 timeline aggregated from the ``--recovery-ledger``
    gate ledgers with this cycle's admission state; the bounded
-   plan lands in the report's ``recovery`` section. It executes
-   nothing: no drain is cleared, nothing is killed, and the
-   recovery executor is never invoked from here; then
+   plan lands in the report's ``recovery`` section. With
+   ``--recovery-plan-out`` (M62, #417/#419; only together with
+   ``--recovery-policy``) the same plan is also written atomically
+   (temp file + ``os.replace``) to that path each cycle as a
+   durable handoff the recovery executor can consume directly;
+   a write failure fails the cycle fail-closed before persist,
+   like a corrupt policy. It executes nothing: no drain is
+   cleared, nothing is killed, and the recovery executor is
+   never invoked from here; then
 7. ``persist``   -- atomic state writes, snapshot last
 
 Without ``--fingerprint-registry`` / ``--recovery-policy`` the
@@ -37,8 +43,8 @@ behaviour. The recovery stage's timeline comes from gate ledgers,
 never synthesized from admission state (which carries no pause
 episodes or blocked counts); enabling it without a ledger, or
 giving ``--recovery-ledger`` / ``--recovery-prior`` /
-``--recovery-work-items`` without the policy, is a configuration
-error (exit 2) before any cycle runs. The policy / prior /
+``--recovery-work-items`` / ``--recovery-plan-out`` without the
+policy is a configuration error (exit 2) before any cycle runs. The policy / prior /
 work-item files are read inside the stage each cycle, so a corrupt
 policy or unreadable ledger fails that cycle fail-closed
 (``failed_stage`` is ``recovery``; admission state / snapshot are
@@ -374,7 +380,8 @@ def validate_fingerprint_config(registry=None, hook_argv=None,
 # ---------------------------------------------------------------------------
 
 def validate_recovery_config(policy_path=None, ledger_paths=None,
-                             prior_path=None, work_items_path=None):
+                             prior_path=None, work_items_path=None,
+                             plan_out_path=None):
     """Normalized recovery-stage config, or None when disabled.
 
     ``policy_path`` (``--recovery-policy``) is the opt-in switch.
@@ -395,6 +402,7 @@ def validate_recovery_config(policy_path=None, ledger_paths=None,
         "--recovery-ledger": ledgers or None,
         "--recovery-prior": prior_path,
         "--recovery-work-items": work_items_path,
+        "--recovery-plan-out": plan_out_path,
     }
     if policy_path is None:
         given = [name for name, value in passthrough.items()
@@ -416,7 +424,9 @@ def validate_recovery_config(policy_path=None, ledger_paths=None,
                         ("--recovery-prior",
                          [prior_path] if prior_path else []),
                         ("--recovery-work-items",
-                         [work_items_path] if work_items_path else [])):
+                         [work_items_path] if work_items_path else []),
+                        ("--recovery-plan-out",
+                         [plan_out_path] if plan_out_path else [])):
         for path in value:
             if not isinstance(path, str) or not path.strip():
                 raise ValueError("%s must be a non-empty path" % name)
@@ -425,6 +435,7 @@ def validate_recovery_config(policy_path=None, ledger_paths=None,
         "ledger_paths": ledgers,
         "prior_path": prior_path,
         "work_items_path": work_items_path,
+        "plan_out_path": plan_out_path,
         "prior_actions": [],
     }
 
@@ -1042,6 +1053,18 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                 plan = recovery_mod.plan_recovery(
                     timeline, policy=policy_doc, now=cycle_now,
                     prior_actions=prior, work_items=work_items)
+                if recovery.get("plan_out_path"):
+                    # M62 durable handoff: the exact plan object
+                    # (guardian-recovery-plan/1, generated_at
+                    # included) is written atomically inside the
+                    # recovery stage, before persist. A write
+                    # failure therefore fails the cycle
+                    # fail-closed exactly like a corrupt policy:
+                    # admission state / snapshot keep their
+                    # previous good values, and the prior-action
+                    # accumulation below never runs. The executor
+                    # is still never invoked from here.
+                    atomic_write_json(recovery["plan_out_path"], plan)
                 counts = dict(plan["counts"])
                 counts["truncated"] = plan["truncated"]
                 return plan, counts
@@ -1129,7 +1152,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               fingerprint_diagnosis_timeout=None,
               fingerprint_hook_runner=None,
               recovery_policy=None, recovery_ledgers=None,
-              recovery_prior=None, recovery_work_items=None):
+              recovery_prior=None, recovery_work_items=None,
+              recovery_plan_out=None):
     """Run one cycle under the lock; returns the cycle report dict.
 
     Stage failures are reported (``status: "failed"``), not raised;
@@ -1148,7 +1172,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
     recovery = validate_recovery_config(
         policy_path=recovery_policy, ledger_paths=recovery_ledgers,
         prior_path=recovery_prior,
-        work_items_path=recovery_work_items)
+        work_items_path=recovery_work_items,
+        plan_out_path=recovery_plan_out)
     subjects = _prepare(state_dir, subjects, host_id)
     if drains_path is None:
         drains_path = os.path.join(state_dir, DRAINS_NAME)
@@ -1191,7 +1216,8 @@ def _loop_context(state_dir, cycle_kwargs):
         policy_path=cycle_kwargs.pop("recovery_policy", None),
         ledger_paths=cycle_kwargs.pop("recovery_ledgers", None),
         prior_path=cycle_kwargs.pop("recovery_prior", None),
-        work_items_path=cycle_kwargs.pop("recovery_work_items", None))
+        work_items_path=cycle_kwargs.pop("recovery_work_items", None),
+        plan_out_path=cycle_kwargs.pop("recovery_plan_out", None))
     return {
         "fingerprint": fingerprint,
         "recovery": recovery,
@@ -1608,6 +1634,18 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                         help="work items JSON list with "
                              "submission_state for the recovery "
                              "planner; requires --recovery-policy")
+    parser.add_argument("--recovery-plan-out",
+                        help="durable plan handoff (M62): write each "
+                             "cycle's recovery plan atomically "
+                             "(temp file + replace) to this path, "
+                             "in the exact guardian-recovery-plan/1 "
+                             "format the recovery executor "
+                             "consumes; a write failure fails the "
+                             "cycle and keeps the previous "
+                             "admission state/snapshot. Requires "
+                             "--recovery-policy; unset: no plan "
+                             "file, behaviour unchanged. The "
+                             "executor is never invoked here")
     parser.add_argument("--now", type=float,
                         help="epoch seconds override for cycle 0 "
                              "(testing/replay)")
@@ -1668,7 +1706,8 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             policy_path=args.recovery_policy,
             ledger_paths=args.recovery_ledger,
             prior_path=args.recovery_prior,
-            work_items_path=args.recovery_work_items)
+            work_items_path=args.recovery_work_items,
+            plan_out_path=args.recovery_plan_out)
     except ValueError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
         return 2
@@ -1715,7 +1754,8 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         recovery_policy=args.recovery_policy,
         recovery_ledgers=args.recovery_ledger,
         recovery_prior=args.recovery_prior,
-        recovery_work_items=args.recovery_work_items)
+        recovery_work_items=args.recovery_work_items,
+        recovery_plan_out=args.recovery_plan_out)
     try:
         if args.loop:
             stop_flag = {"requested": False}
