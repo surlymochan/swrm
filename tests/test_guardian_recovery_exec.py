@@ -1,11 +1,15 @@
 """M48 slice 2 tests: bounded recovery executor (#348)."""
 
+import contextlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -497,6 +501,205 @@ class RecoveryExecTests(unittest.TestCase):
             ledger_path=self.ledger, now=NOW)
         self.assertEqual(outcome["counts"]["planned"], 0)
         self.assertFalse(os.path.exists(self.ledger))
+
+    # M64 ledger cross-process lock (#428)
+    def test_concurrent_subprocesses_single_consumption(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        release = os.path.join(self.tmp.name, "release")
+        hook = (
+            "import os, sys, time\n"
+            "open(%r, 'a').write(sys.argv[1] + '\\n')\n"
+            "deadline = time.time() + 60\n"
+            "while not os.path.exists(%r) and time.time() < deadline:\n"
+            "    time.sleep(0.05)\n" % (marker, release))
+        plan = plan_with([reschedule("lane:lane-1"),
+                          reschedule("lane:lane-2")])
+        plan["generated_at"] = time.time()
+        plan_path = os.path.join(self.tmp.name, "plan.json")
+        policy_path = os.path.join(self.tmp.name, "policy.json")
+        with open(plan_path, "w", encoding="utf-8") as handle:
+            json.dump(plan, handle)
+        with open(policy_path, "w", encoding="utf-8") as handle:
+            json.dump(policy(
+                argv=[sys.executable, "-c", hook, "{subject}"],
+                cooldown_s=0), handle)
+        argv = [sys.executable,
+                str(ROOT / "bin" / "guardian_recovery_exec.py"),
+                "--plan", plan_path, "--policy", policy_path,
+                "--ledger", self.ledger]
+        procs = [subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+                 for _ in range(2)]
+        try:
+            # The winner blocks inside its first hook (barrier file
+            # absent); the loser must be refused as already consumed
+            # while the winner is still executing -- proof the lock
+            # is not held across hooks. If anti-replay were broken,
+            # both would block in hooks and neither would exit.
+            deadline = time.time() + 60
+            exited = []
+            while time.time() < deadline:
+                exited = [p for p in procs if p.poll() is not None]
+                if exited:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(exited), 1)
+            loser = exited[0]
+            winner = procs[1] if loser is procs[0] else procs[0]
+            self.assertIsNone(winner.poll())
+            self.assertEqual(self.marker_lines(marker), 1)
+        finally:
+            with open(release, "w", encoding="utf-8") as handle:
+                handle.write("go\n")
+        outputs = [p.communicate(timeout=60) for p in procs]
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 1])
+        loser_out = outputs[procs.index(loser)][0]
+        self.assertIn("already consumed", loser_out)
+        with open(marker, encoding="utf-8") as handle:
+            self.assertEqual(sorted(handle.read().splitlines()),
+                             ["lane:lane-1", "lane:lane-2"])
+        rows = self.read_ledger()  # every row parses as JSON
+        self.assertEqual(rows[0]["result"], "plan_consumed")
+        self.assertEqual(
+            sum(1 for r in rows if r["result"] == "plan_consumed"), 1)
+        self.assertEqual(
+            sum(1 for r in rows if r["result"] == "executed"), 2)
+        self.assertEqual(
+            sum(1 for r in rows if r["result"] == "rejected"), 2)
+        self.assertTrue(os.path.exists(self.ledger + ".lock"))
+
+    def test_lock_timeout_fails_closed_zero_execution(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        lock_path = self.ledger + ".lock"
+        holder = open(lock_path, "a+", encoding="utf-8")
+        try:
+            executor._flock(holder, executor.LOCK_EX)
+            started = time.monotonic()
+            with self.assertRaises(executor.LedgerLockTimeout) as ctx:
+                executor.execute_plan(
+                    plan_with([reschedule()]),
+                    policy=self.marker_policy(marker),
+                    ledger_path=self.ledger, now=NOW,
+                    lock_timeout_seconds=0.3)
+            self.assertGreaterEqual(time.monotonic() - started, 0.3)
+            self.assertIn(lock_path, str(ctx.exception))
+            self.assertIn("0.3", str(ctx.exception))
+            # Dry-run snapshot read is locked too: also fails closed.
+            with self.assertRaises(executor.LedgerLockTimeout):
+                executor.execute_plan(
+                    plan_with([reschedule()]),
+                    policy=self.marker_policy(marker),
+                    ledger_path=self.ledger, dry_run=True, now=NOW,
+                    lock_timeout_seconds=0.3)
+            # CLI surfaces the timeout as exit 2.
+            plan_path = os.path.join(self.tmp.name, "plan.json")
+            policy_path = os.path.join(self.tmp.name, "policy.json")
+            with open(plan_path, "w", encoding="utf-8") as handle:
+                json.dump(plan_with([reschedule()]), handle)
+            with open(policy_path, "w", encoding="utf-8") as handle:
+                json.dump(self.marker_policy(marker), handle)
+            rc = executor.main(
+                ["--plan", plan_path, "--policy", policy_path,
+                 "--ledger", self.ledger, "--now", str(NOW),
+                 "--lock-timeout-seconds", "0.3"])
+            self.assertEqual(rc, 2)
+        finally:
+            executor._flock(holder, executor.LOCK_UN)
+            holder.close()
+        # Zero hooks, zero ledger rows while the lock was held.
+        self.assertEqual(self.marker_lines(marker), 0)
+        self.assertFalse(os.path.exists(self.ledger))
+        # Lock released: execution works again.
+        outcome = executor.execute_plan(
+            plan_with([reschedule()]),
+            policy=self.marker_policy(marker),
+            ledger_path=self.ledger, now=NOW,
+            lock_timeout_seconds=1.0)
+        self.assertEqual(outcome["counts"]["executed"], 1)
+
+    def test_invalid_lock_timeout_values_fail_loud(self):
+        self.assertEqual(executor.validate_lock_timeout(None),
+                         executor.DEFAULT_LOCK_TIMEOUT_S)
+        self.assertEqual(executor.validate_lock_timeout(0), 0.0)
+        for bad in (True, -1, float("inf"), float("nan"), 3600.1,
+                    "5"):
+            with self.assertRaises(ValueError):
+                executor.execute_plan(
+                    plan_with([reschedule()]), policy=policy(),
+                    ledger_path=self.ledger, now=NOW,
+                    lock_timeout_seconds=bad)
+        self.assertFalse(os.path.exists(self.ledger))
+        plan_path = os.path.join(self.tmp.name, "plan.json")
+        with open(plan_path, "w", encoding="utf-8") as handle:
+            json.dump(plan_with([reschedule()]), handle)
+        rc = executor.main(
+            ["--plan", plan_path, "--ledger", self.ledger,
+             "--now", str(NOW), "--lock-timeout-seconds=-1"])
+        self.assertEqual(rc, 2)
+
+    def test_dry_run_creates_lock_sidecar_not_ledger(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        outcome = executor.execute_plan(
+            plan_with([reschedule()]),
+            policy=self.marker_policy(marker),
+            ledger_path=self.ledger, dry_run=True, now=NOW)
+        self.assertEqual(outcome["counts"]["would_execute"], 1)
+        self.assertFalse(os.path.exists(self.ledger))
+        self.assertTrue(os.path.exists(self.ledger + ".lock"))
+        self.assertEqual(self.marker_lines(marker), 0)
+        # Dry-run did not consume: real execution still succeeds.
+        outcome = executor.execute_plan(
+            plan_with([reschedule()]),
+            policy=self.marker_policy(marker),
+            ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["executed"], 1)
+
+    def test_result_append_lock_timeout_fails_loud(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        real_lock = executor.ledger_lock
+        calls = []
+
+        @contextlib.contextmanager
+        def flaky_lock(path, timeout=None):
+            calls.append(path)
+            if len(calls) == 1:
+                with real_lock(path, timeout):
+                    yield path + ".lock"
+            else:
+                raise executor.LedgerLockTimeout(
+                    "recovery ledger lock %s.lock is held by another "
+                    "process and was not released within 0.3 s"
+                    % path)
+
+        with unittest.mock.patch.object(executor, "ledger_lock",
+                                        flaky_lock):
+            with self.assertRaises(executor.LedgerLockTimeout) as ctx:
+                executor.execute_plan(
+                    plan_with([reschedule()]),
+                    policy=self.marker_policy(marker),
+                    ledger_path=self.ledger, now=NOW)
+        self.assertIn("result rows were not appended",
+                      str(ctx.exception))
+        # Hook ran and consumption is durable (no replay possible);
+        # only the result rows are missing.
+        self.assertEqual(self.marker_lines(marker), 1)
+        self.assertEqual([r["result"] for r in self.read_ledger()],
+                         ["plan_consumed"])
+
+    def test_corrupt_ledger_releases_lock(self):
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            handle.write("not json\n")
+        with self.assertRaises(ValueError):
+            executor.execute_plan(
+                plan_with([reschedule()]), policy=policy(),
+                ledger_path=self.ledger, now=NOW,
+                lock_timeout_seconds=1.0)
+        os.remove(self.ledger)
+        outcome = executor.execute_plan(
+            plan_with([reschedule()]), policy=policy(),
+            ledger_path=self.ledger, now=NOW,
+            lock_timeout_seconds=1.0)
+        self.assertEqual(outcome["counts"]["executed"], 1)
 
 
 if __name__ == "__main__":

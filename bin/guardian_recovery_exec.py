@@ -50,6 +50,29 @@ Hard guardrails:
   ``plan_fingerprint`` are tolerated. This is on by default for the
   real-execution path, which already requires an explicit policy
   and ledger; without a policy nothing runs, as before.
+- Ledger cross-process lock (M64): whenever a ledger path is in
+  play (real execution, and ``--dry-run`` reading a ledger
+  snapshot), ledger access is serialised by a ``<ledger>.lock``
+  sidecar exclusive lock (the ``guardian_fingerprint.py`` pattern:
+  fcntl/msvcrt, bounded polling wait, lock file never unlinked,
+  fd non-inheritable), including when the ledger file does not
+  exist yet -- two concurrent first executions cannot both observe
+  "not consumed". The lock covers only (a) reading ledger state,
+  deciding every action and appending the write-ahead
+  ``plan_consumed`` marker, and separately (b) appending the
+  result rows; hooks run unlocked, so a concurrent second executor
+  immediately sees the consumed plan and is refused instead of
+  blocking behind hook execution, and concurrent appends never
+  interleave. ``--dry-run`` holds the lock only while reading its
+  snapshot, writes no ledger rows and never consumes, but may
+  create the ``.lock`` sidecar file. The bounded wait is
+  ``--lock-timeout-seconds`` (default 30, range [0, 3600], strict
+  validation, no "never lock" / "wait forever" setting); on
+  timeout nothing executes and no ledger row is written (fail
+  closed), and the error names the lock path and timeout. If the
+  result-row append cannot acquire the lock after hooks ran, that
+  also fails loud: the consumption marker is already durable, so
+  the plan cannot replay, but the result rows are missing.
 
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
@@ -57,6 +80,12 @@ changes; this is a new standalone entry, like the planner.
 """
 
 import argparse
+import contextlib
+try:
+    import fcntl
+except ImportError:  # Windows: no fcntl; _flock() falls back to msvcrt.
+    fcntl = None
+    import msvcrt
 import hashlib
 import json
 import os
@@ -76,8 +105,121 @@ MAX_TIMEOUT_S = 3600
 DEFAULT_TIMEOUT_S = 60
 TAIL_CHARS = 500
 MAX_FUTURE_SKEW_S = 60
+DEFAULT_LOCK_TIMEOUT_S = 30.0
+MAX_LOCK_TIMEOUT_S = 3600.0
+LOCK_POLL_INTERVAL_S = 0.05
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _ALLOWED_PLACEHOLDERS = ("subject", "work_item")
+
+
+class LedgerLockTimeout(ValueError):
+    """Ledger lock not acquired within the bounded wait (M64).
+
+    Fail loud (exit 2): proceeding unlocked would let two
+    executors both observe "not consumed" and double-run hooks,
+    and blocking forever would stall behind a stuck peer.
+    """
+
+
+if fcntl is not None:
+    LOCK_EX = fcntl.LOCK_EX
+    LOCK_NB = fcntl.LOCK_NB
+    LOCK_UN = fcntl.LOCK_UN
+else:  # pragma: no cover - exercised on Windows only
+    LOCK_EX = 0x1
+    LOCK_NB = 0x2
+    LOCK_UN = 0x4
+
+
+def _flock(target, op):
+    """Exclusive advisory lock on an open file or fd.
+
+    Mirrors ``guardian_fingerprint._flock`` (M58): POSIX uses
+    flock(2) via fcntl; Windows has no flock, so msvcrt.locking
+    on byte 0 is the closest equivalent. Non-blocking contention
+    is normalised to BlockingIOError on both platforms.
+    """
+    if fcntl is not None:
+        fcntl.flock(target, op)
+        return
+    fd = target if isinstance(target, int) else target.fileno()  # noqa: F821 - msvcrt imported above
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        pass
+    if op & LOCK_UN:  # pragma: no cover - Windows only
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    try:  # pragma: no cover - Windows only
+        msvcrt.locking(
+            fd, msvcrt.LK_NBLCK if op & LOCK_NB else msvcrt.LK_LOCK, 1)
+    except OSError as exc:
+        if op & LOCK_NB:
+            raise BlockingIOError(str(exc)) from exc
+        raise
+
+
+def validate_lock_timeout(value):
+    """Validated lock wait seconds or raise ValueError (M64).
+
+    ``None`` means the default bounded wait. Illegal values
+    (bool, negative, non-finite, non-numeric, beyond the bound)
+    fail loud; they are never silently clamped, and there is no
+    "wait forever" or "do not lock" setting.
+    """
+    if value is None:
+        return DEFAULT_LOCK_TIMEOUT_S
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or value < 0 \
+            or value > MAX_LOCK_TIMEOUT_S:
+        raise ValueError(
+            "lock timeout must be a number in [0, %g] seconds"
+            % MAX_LOCK_TIMEOUT_S)
+    return float(value)
+
+
+@contextlib.contextmanager
+def ledger_lock(ledger_path, timeout_seconds=None):
+    """Hold the ``<ledger>.lock`` sidecar lock (M64, #428).
+
+    Polls a non-blocking exclusive lock until ``timeout_seconds``
+    (default DEFAULT_LOCK_TIMEOUT_S) elapses, then raises
+    LedgerLockTimeout naming the lock path and timeout. The lock
+    file is created if absent and never unlinked. The lock is
+    released on exit however the body ends; the fd is
+    non-inheritable (PEP 446) and hooks run with close_fds, so a
+    hook child cannot keep the lock alive past this process.
+    """
+    timeout = validate_lock_timeout(timeout_seconds)
+    lock_path = ledger_path + ".lock"
+    directory = os.path.dirname(os.path.abspath(lock_path))
+    os.makedirs(directory, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                _flock(handle, LOCK_EX | LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LedgerLockTimeout(
+                        "recovery ledger lock %s is held by another "
+                        "process and was not released within %g s; "
+                        "refusing to proceed unlocked (nothing "
+                        "executed, no ledger rows written)"
+                        % (lock_path, timeout))
+                time.sleep(min(LOCK_POLL_INTERVAL_S, remaining))
+        try:
+            yield lock_path
+        finally:
+            try:
+                _flock(handle, LOCK_UN)
+            except OSError:
+                pass  # closing the fd below releases it anyway
+    finally:
+        handle.close()
 
 
 def _validate_hooks(policy):
@@ -238,13 +380,19 @@ def _tail(text):
 
 
 def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
-                 now=None):
+                 now=None, lock_timeout_seconds=None):
     """Execute a bounded recovery plan. Returns a result dict.
 
     ``policy=None`` executes nothing. Malformed plan/policy raises
     ``ValueError`` (fail loud). Execution requires ``ledger_path``
-    unless ``dry_run``; dry-run writes nothing.
+    unless ``dry_run``; dry-run writes no ledger rows (it may
+    create the ``<ledger>.lock`` sidecar, M64).
+    ``lock_timeout_seconds`` bounds the ledger-lock wait (default
+    DEFAULT_LOCK_TIMEOUT_S); illegal values raise ``ValueError``
+    and a lock timeout raises ``LedgerLockTimeout`` with nothing
+    executed.
     """
+    lock_timeout = validate_lock_timeout(lock_timeout_seconds)
     if now is None:
         now = time.time()
     if not isinstance(plan, dict) or plan.get("schema") != planner.SCHEMA:
@@ -270,110 +418,133 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         raise ValueError(
             "execution requires a recovery ledger path (--ledger); "
             "use --dry-run to validate without executing")
-    prior, consumed = _ledger_state(ledger_path)
-    stale_reason = _plan_freshness_rejection(plan, bounds, now)
-    replay_reason = None
-    if actions and pfp in consumed:
-        replay_reason = (
-            "plan %s already consumed (single-consumption, M63); "
-            "replay refused, nothing executes -- mint a new plan"
-            % pfp)
-    consumption_marked = False
+    def decide():
+        """Read ledger state and decide every action (no hooks).
 
-    results = []
-    per_subject = {}
-    attempts = 0
-    for entry in actions:
-        if not isinstance(entry, dict):
-            raise ValueError("plan action malformed: %r" % (entry,))
-        subject = entry.get("subject")
-        action = entry.get("action")
-        fingerprint = entry.get("fingerprint")
-        evidence = entry.get("evidence") \
-            if isinstance(entry.get("evidence"), dict) else {}
-        work_item = evidence.get("work_item")
-        record = {"schema": LEDGER_SCHEMA, "action": action,
-                  "fingerprint": fingerprint, "plan_fingerprint": pfp,
-                  "subject": subject,
-                  "work_item": work_item, "executed_at": now,
-                  "duration_s": 0.0, "exit_code": None}
+        Runs under the ledger lock when a ledger path is in play
+        (M64), so the consumed/cooldown snapshot and the caller's
+        write-ahead consumption marker are one critical section.
+        Returns (results, queue): results holds every action's
+        record in plan order; queue holds (record, hook, argv) for
+        actions that will really run (empty on dry-run).
+        """
+        prior, consumed = _ledger_state(ledger_path)
+        stale_reason = _plan_freshness_rejection(plan, bounds, now)
+        replay_reason = None
+        if actions and pfp in consumed:
+            replay_reason = (
+                "plan %s already consumed (single-consumption, M63); "
+                "replay refused, nothing executes -- mint a new plan"
+                % pfp)
+        results = []
+        queue = []
+        per_subject = {}
+        attempts = 0
+        for entry in actions:
+            if not isinstance(entry, dict):
+                raise ValueError("plan action malformed: %r" % (entry,))
+            subject = entry.get("subject")
+            action = entry.get("action")
+            fingerprint = entry.get("fingerprint")
+            evidence = entry.get("evidence") \
+                if isinstance(entry.get("evidence"), dict) else {}
+            work_item = evidence.get("work_item")
+            record = {"schema": LEDGER_SCHEMA, "action": action,
+                      "fingerprint": fingerprint,
+                      "plan_fingerprint": pfp,
+                      "subject": subject,
+                      "work_item": work_item, "executed_at": now,
+                      "duration_s": 0.0, "exit_code": None}
 
-        def reject(reason):
-            record["result"] = "rejected"
-            record["reason"] = reason
-            results.append(record)
+            def reject(reason, record=record):
+                record["result"] = "rejected"
+                record["reason"] = reason
+                results.append(record)
 
-        if replay_reason is not None:
-            reject(replay_reason)
-            continue
-        if stale_reason is not None:
-            reject(stale_reason)
-            continue
-        if action not in planner.ACTIONS:
-            reject("unknown or kill-class action %r; never executed"
-                   % (action,))
-            continue
-        if action not in bounds["allowed_actions"]:
-            reject("action %s not in policy allowed_actions %s"
-                   % (action, bounds["allowed_actions"]))
-            continue
-        if not subject or not isinstance(subject, str):
-            reject("action subject missing or malformed")
-            continue
-        expected = _expected_fingerprint(entry)
-        if expected is None:
-            reject("fingerprint cannot be re-validated: evidence has "
-                   "no episode_started_at or work_item")
-            continue
-        if fingerprint != expected:
-            reject("fingerprint mismatch: plan carries %r, recomputed "
-                   "%r; tampered or stale plan" % (fingerprint, expected))
-            continue
-        last = prior.get(fingerprint)
-        if last is not None and now - last < bounds["cooldown_s"]:
-            reject("same fingerprint executed %.0fs ago, inside "
-                   "cooldown %.0fs" % (now - last, bounds["cooldown_s"]))
-            continue
-        if per_subject.get(subject, 0) >= bounds["per_subject_cap"]:
-            reject("per_subject_cap %d reached"
-                   % bounds["per_subject_cap"])
-            continue
-        if attempts >= bounds["max_actions"]:
-            reject("max_actions budget %d exhausted"
-                   % bounds["max_actions"])
-            continue
-        hook = hooks.get(action)
-        if hook is None:
-            reject("no command hook configured for %s; nothing runs "
-                   "by default" % action)
-            continue
+            if replay_reason is not None:
+                reject(replay_reason)
+                continue
+            if stale_reason is not None:
+                reject(stale_reason)
+                continue
+            if action not in planner.ACTIONS:
+                reject("unknown or kill-class action %r; never executed"
+                       % (action,))
+                continue
+            if action not in bounds["allowed_actions"]:
+                reject("action %s not in policy allowed_actions %s"
+                       % (action, bounds["allowed_actions"]))
+                continue
+            if not subject or not isinstance(subject, str):
+                reject("action subject missing or malformed")
+                continue
+            expected = _expected_fingerprint(entry)
+            if expected is None:
+                reject("fingerprint cannot be re-validated: evidence "
+                       "has no episode_started_at or work_item")
+                continue
+            if fingerprint != expected:
+                reject("fingerprint mismatch: plan carries %r, "
+                       "recomputed %r; tampered or stale plan"
+                       % (fingerprint, expected))
+                continue
+            last = prior.get(fingerprint)
+            if last is not None and now - last < bounds["cooldown_s"]:
+                reject("same fingerprint executed %.0fs ago, inside "
+                       "cooldown %.0fs"
+                       % (now - last, bounds["cooldown_s"]))
+                continue
+            if per_subject.get(subject, 0) >= bounds["per_subject_cap"]:
+                reject("per_subject_cap %d reached"
+                       % bounds["per_subject_cap"])
+                continue
+            if attempts >= bounds["max_actions"]:
+                reject("max_actions budget %d exhausted"
+                       % bounds["max_actions"])
+                continue
+            hook = hooks.get(action)
+            if hook is None:
+                reject("no command hook configured for %s; nothing "
+                       "runs by default" % action)
+                continue
 
-        argv = _substitute(hook["argv"], subject, work_item)
-        record["argv"] = argv
-        if dry_run:
-            record["result"] = "would_execute"
-            record["reason"] = "dry-run: validated, not executed"
-            results.append(record)
+            argv = _substitute(hook["argv"], subject, work_item)
+            record["argv"] = argv
             attempts += 1
             per_subject[subject] = per_subject.get(subject, 0) + 1
-            continue
+            results.append(record)
+            if dry_run:
+                record["result"] = "would_execute"
+                record["reason"] = "dry-run: validated, not executed"
+            else:
+                queue.append((record, hook, argv))
+        return results, queue
 
-        attempts += 1
-        per_subject[subject] = per_subject.get(subject, 0) + 1
-        if not consumption_marked:
-            # Write-ahead (M63): the plan is consumed from the moment
-            # the first hook starts, even if it fails or this process
-            # dies mid-plan. If the marker cannot be written, the
-            # OSError propagates and no hook runs (fail closed).
-            _append_ledger_rows(ledger_path, [{
-                "schema": LEDGER_SCHEMA, "action": None,
-                "fingerprint": None, "plan_fingerprint": pfp,
-                "subject": None, "work_item": None,
-                "executed_at": now, "duration_s": 0.0,
-                "exit_code": None, "result": "plan_consumed",
-                "reason": "plan consumption started; identical plan "
-                          "will not execute again (M63)"}])
-            consumption_marked = True
+    if ledger_path:
+        # Critical section 1 (M64): snapshot + decision + write-ahead
+        # consumption marker under the sidecar lock; released before
+        # any hook runs so a concurrent executor is refused at once.
+        with ledger_lock(ledger_path, lock_timeout):
+            results, queue = decide()
+            if queue:
+                # Write-ahead (M63): the plan is consumed from the
+                # moment the first hook starts, even if it fails or
+                # this process dies mid-plan. If the marker cannot
+                # be written, the OSError propagates and no hook
+                # runs (fail closed).
+                _append_ledger_rows(ledger_path, [{
+                    "schema": LEDGER_SCHEMA, "action": None,
+                    "fingerprint": None, "plan_fingerprint": pfp,
+                    "subject": None, "work_item": None,
+                    "executed_at": now, "duration_s": 0.0,
+                    "exit_code": None, "result": "plan_consumed",
+                    "reason": "plan consumption started; identical "
+                              "plan will not execute again (M63)"}])
+    else:
+        # Dry-run without a ledger: no snapshot to protect.
+        results, queue = decide()
+
+    for record, hook, argv in queue:
         started = time.monotonic()
         record["executed_at"] = time.time()
         try:
@@ -406,10 +577,18 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             record["reason"] = "hook could not start: %s; recorded, " \
                                "not retried" % error
         record["duration_s"] = round(time.monotonic() - started, 6)
-        results.append(record)
 
     if not dry_run and results:
-        _append_ledger_rows(ledger_path, results)
+        # Critical section 2 (M64): result appends serialised so
+        # concurrent executors' rows never interleave.
+        try:
+            with ledger_lock(ledger_path, lock_timeout):
+                _append_ledger_rows(ledger_path, results)
+        except LedgerLockTimeout as error:
+            raise LedgerLockTimeout(
+                "%s; hooks already ran and plan consumption is "
+                "recorded, but the result rows were not appended"
+                % error) from error
 
     counts = {"planned": len(actions),
               "executed": sum(1 for r in results
@@ -448,14 +627,22 @@ def main(argv=None):
                              "write no ledger")
     parser.add_argument("--now", type=float,
                         help="epoch seconds override (testing)")
+    parser.add_argument(
+        "--lock-timeout-seconds", type=float,
+        default=DEFAULT_LOCK_TIMEOUT_S,
+        help="bounded wait for the <ledger>.lock cross-process "
+             "lock (M64; default %g, range [0, %g]; on timeout "
+             "nothing executes and no ledger rows are written)"
+             % (DEFAULT_LOCK_TIMEOUT_S, MAX_LOCK_TIMEOUT_S))
     args = parser.parse_args(argv)
 
     try:
         plan = _load_json(args.plan)
         policy = _load_json(args.policy) if args.policy else None
-        outcome = execute_plan(plan, policy=policy,
-                               ledger_path=args.ledger,
-                               dry_run=args.dry_run, now=args.now)
+        outcome = execute_plan(
+            plan, policy=policy, ledger_path=args.ledger,
+            dry_run=args.dry_run, now=args.now,
+            lock_timeout_seconds=args.lock_timeout_seconds)
     except (OSError, ValueError) as error:
         print(json.dumps({"schema": SCHEMA, "error": str(error)},
                          sort_keys=True))
