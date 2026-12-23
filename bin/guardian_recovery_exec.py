@@ -32,6 +32,24 @@ Hard guardrails:
   than policy ``max_plan_age_s`` (default 900) is stale -- every
   action is rejected and recorded, nothing executes. The timeline
   a stale plan was minted against may no longer hold.
+- Single consumption (M63): a plan is identified by its
+  ``plan_fingerprint`` (stable hash of the canonical plan content:
+  schema + ``generated_at`` + actions; distinct from the per-action
+  ``fingerprint``). Immediately before the first hook really runs, a
+  write-ahead ``plan_consumed`` marker is appended to the recovery
+  ledger and fsynced. Replaying the identical plan afterwards is
+  rejected wholesale -- zero hooks, recorded, non-zero exit -- even
+  inside the freshness window and with ``cooldown_s`` 0. Once
+  consumption starts the plan stays consumed even if hooks fail or
+  time out (no automatic replay of a partially-applied plan; mint a
+  new plan instead); a plan whose actions are all rejected before
+  any hook runs is not consumed. ``--dry-run`` never consumes and
+  writes no ledger, but reports an already-consumed plan as
+  rejected. A corrupt ledger line (non-JSON / non-object) fails
+  closed: nothing executes. Legacy ledger rows without
+  ``plan_fingerprint`` are tolerated. This is on by default for the
+  real-execution path, which already requires an explicit policy
+  and ledger; without a policy nothing runs, as before.
 
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
@@ -39,6 +57,7 @@ changes; this is a new standalone entry, like the planner.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -113,29 +132,72 @@ def _expected_fingerprint(action_entry):
         action_entry.get("subject"), action_entry.get("action"), seed)
 
 
-def _ledger_prior(ledger_path):
-    """Fingerprint -> latest executed_at from an existing ledger."""
+def plan_fingerprint(plan):
+    """Stable identity of one minted plan (M63).
+
+    Hash of the canonical plan content (schema + ``generated_at`` +
+    actions). Distinct from the per-action ``fingerprint`` (subject
+    + action + episode): two plans carrying the same actions but
+    minted at different times are different plans, and any content
+    change changes this fingerprint.
+    """
+    canonical = json.dumps(
+        {"schema": plan.get("schema"),
+         "generated_at": plan.get("generated_at"),
+         "actions": plan.get("actions")},
+        sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _ledger_state(ledger_path):
+    """(action fingerprint -> latest executed_at, consumed plan fps).
+
+    A corrupt line (non-JSON or non-object) raises ``ValueError``:
+    if the ledger cannot be read back whole, "not consumed" cannot
+    be proven, so execution fails closed (M63). Legacy rows without
+    ``plan_fingerprint`` simply contribute no consumption marker.
+    """
     latest = {}
+    consumed = set()
     if not ledger_path or not os.path.exists(ledger_path):
-        return latest
-    with open(ledger_path, encoding="utf-8", errors="replace") as handle:
-        for line in handle:
+        return latest, consumed
+    with open(ledger_path, encoding="utf-8") as handle:
+        for lineno, line in enumerate(handle, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 entry = json.loads(line)
             except ValueError:
-                continue
+                raise ValueError(
+                    "recovery ledger %s line %d is corrupt (not "
+                    "JSON); failing closed, nothing executes"
+                    % (ledger_path, lineno))
             if not isinstance(entry, dict):
-                continue
+                raise ValueError(
+                    "recovery ledger %s line %d is corrupt (not a "
+                    "JSON object); failing closed, nothing executes"
+                    % (ledger_path, lineno))
+            if entry.get("result") == "plan_consumed" \
+                    and entry.get("plan_fingerprint"):
+                consumed.add(entry["plan_fingerprint"])
             fingerprint = entry.get("fingerprint")
             ts = entry.get("executed_at")
             if fingerprint and isinstance(ts, (int, float)) \
                     and not isinstance(ts, bool):
                 if fingerprint not in latest or ts > latest[fingerprint]:
                     latest[fingerprint] = float(ts)
-    return latest
+    return latest, consumed
+
+
+def _append_ledger_rows(ledger_path, rows):
+    parent = os.path.dirname(os.path.abspath(ledger_path))
+    os.makedirs(parent, exist_ok=True)
+    with open(ledger_path, "a", encoding="utf-8") as handle:
+        for record in rows:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _plan_freshness_rejection(plan, bounds, now):
@@ -193,8 +255,10 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
     if len(actions) > MAX_PLAN_ACTIONS:
         raise ValueError("plan actions exceed cap %d" % MAX_PLAN_ACTIONS)
 
+    pfp = plan_fingerprint(plan)
     if policy is None:
         return {"schema": SCHEMA, "generated_at": now, "dry_run": dry_run,
+                "plan_fingerprint": pfp,
                 "policy": None, "results": [],
                 "counts": {"planned": len(actions), "executed": 0,
                            "failed": 0, "rejected": 0},
@@ -206,8 +270,15 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         raise ValueError(
             "execution requires a recovery ledger path (--ledger); "
             "use --dry-run to validate without executing")
-    prior = _ledger_prior(ledger_path)
+    prior, consumed = _ledger_state(ledger_path)
     stale_reason = _plan_freshness_rejection(plan, bounds, now)
+    replay_reason = None
+    if actions and pfp in consumed:
+        replay_reason = (
+            "plan %s already consumed (single-consumption, M63); "
+            "replay refused, nothing executes -- mint a new plan"
+            % pfp)
+    consumption_marked = False
 
     results = []
     per_subject = {}
@@ -222,7 +293,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             if isinstance(entry.get("evidence"), dict) else {}
         work_item = evidence.get("work_item")
         record = {"schema": LEDGER_SCHEMA, "action": action,
-                  "fingerprint": fingerprint, "subject": subject,
+                  "fingerprint": fingerprint, "plan_fingerprint": pfp,
+                  "subject": subject,
                   "work_item": work_item, "executed_at": now,
                   "duration_s": 0.0, "exit_code": None}
 
@@ -231,8 +303,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             record["reason"] = reason
             results.append(record)
 
-        if stale_reason is not None:
-            reject(stale_reason)
+        if replay_reason is not None:
+            reject(replay_reason)
             continue
         if stale_reason is not None:
             reject(stale_reason)
@@ -288,6 +360,20 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
 
         attempts += 1
         per_subject[subject] = per_subject.get(subject, 0) + 1
+        if not consumption_marked:
+            # Write-ahead (M63): the plan is consumed from the moment
+            # the first hook starts, even if it fails or this process
+            # dies mid-plan. If the marker cannot be written, the
+            # OSError propagates and no hook runs (fail closed).
+            _append_ledger_rows(ledger_path, [{
+                "schema": LEDGER_SCHEMA, "action": None,
+                "fingerprint": None, "plan_fingerprint": pfp,
+                "subject": None, "work_item": None,
+                "executed_at": now, "duration_s": 0.0,
+                "exit_code": None, "result": "plan_consumed",
+                "reason": "plan consumption started; identical plan "
+                          "will not execute again (M63)"}])
+            consumption_marked = True
         started = time.monotonic()
         record["executed_at"] = time.time()
         try:
@@ -323,11 +409,7 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         results.append(record)
 
     if not dry_run and results:
-        parent = os.path.dirname(os.path.abspath(ledger_path))
-        os.makedirs(parent, exist_ok=True)
-        with open(ledger_path, "a", encoding="utf-8") as handle:
-            for record in results:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
+        _append_ledger_rows(ledger_path, results)
 
     counts = {"planned": len(actions),
               "executed": sum(1 for r in results
@@ -339,6 +421,7 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
               "would_execute": sum(1 for r in results
                                    if r["result"] == "would_execute")}
     return {"schema": SCHEMA, "generated_at": now, "dry_run": dry_run,
+            "plan_fingerprint": pfp,
             "policy": bounds, "ledger": None if dry_run else ledger_path,
             "results": results, "counts": counts}
 

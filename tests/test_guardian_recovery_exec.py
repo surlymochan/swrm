@@ -71,8 +71,9 @@ class RecoveryExecTests(unittest.TestCase):
             ledger_path=self.ledger, now=NOW)
         self.assertEqual(outcome["counts"]["executed"], 1)
         rows = self.read_ledger()
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
+        self.assertEqual(len(rows), 2)  # M63 marker + action row
+        self.assertEqual(rows[0]["result"], "plan_consumed")
+        row = rows[1]
         for field in ("action", "fingerprint", "subject", "result",
                       "duration_s", "executed_at"):
             self.assertIn(field, row)
@@ -153,12 +154,17 @@ class RecoveryExecTests(unittest.TestCase):
     def test_cooldown_rejects_repeat_from_ledger(self):
         executor.execute_plan(plan_with([reschedule()]), policy=policy(),
                               ledger_path=self.ledger, now=NOW)
+        # A newly minted plan (different plan_fingerprint, same
+        # action fingerprint) is still cooldown-bound (M63 replay
+        # of the identical plan is covered separately).
+        fresh = plan_with([reschedule()])
+        fresh["generated_at"] = NOW + 60
         outcome = executor.execute_plan(
-            plan_with([reschedule()]), policy=policy(),
+            fresh, policy=policy(),
             ledger_path=self.ledger, now=NOW + 60)
         self.assertEqual(outcome["results"][0]["result"], "rejected")
         self.assertIn("cooldown", outcome["results"][0]["reason"])
-        self.assertEqual(len(self.read_ledger()), 2)
+        self.assertEqual(len(self.read_ledger()), 3)
 
     def test_shell_metachar_subject_is_single_argv_no_injection(self):
         marker = os.path.join(self.tmp.name, "pwned")
@@ -193,7 +199,7 @@ class RecoveryExecTests(unittest.TestCase):
             plan_with([reschedule()]), policy=pol,
             ledger_path=self.ledger, now=NOW)
         self.assertEqual(outcome["results"][0]["result"], "timeout")
-        self.assertEqual(len(self.read_ledger()), 1)
+        self.assertEqual(len(self.read_ledger()), 2)
 
     def test_failure_recorded_not_retried(self):
         argv = [sys.executable, "-c", "import sys; sys.exit(3)"]
@@ -203,7 +209,7 @@ class RecoveryExecTests(unittest.TestCase):
         row = outcome["results"][0]
         self.assertEqual(row["result"], "failed")
         self.assertEqual(row["exit_code"], 3)
-        self.assertEqual(len(self.read_ledger()), 1)
+        self.assertEqual(len(self.read_ledger()), 2)
 
     def test_dry_run_executes_nothing_writes_no_ledger(self):
         marker = os.path.join(self.tmp.name, "ran")
@@ -258,11 +264,11 @@ class RecoveryExecTests(unittest.TestCase):
         rc = executor.main(["--plan", plan_path, "--policy", policy_path,
                             "--ledger", self.ledger, "--now", str(NOW)])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(self.read_ledger()), 1)
+        self.assertEqual(len(self.read_ledger()), 2)
         rc = executor.main(["--plan", plan_path,
                             "--ledger", self.ledger, "--now", str(NOW)])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(self.read_ledger()), 1)
+        self.assertEqual(len(self.read_ledger()), 2)
 
     # M62 plan freshness gate
     def test_stale_plan_rejected_and_recorded(self):
@@ -325,6 +331,172 @@ class RecoveryExecTests(unittest.TestCase):
                 planner.merge_policy({"max_plan_age_s": bad})
         self.assertEqual(
             planner.merge_policy({})["max_plan_age_s"], 900)
+
+    # M63 single-consumption anti-replay (#423)
+    def marker_policy(self, marker, **overrides):
+        argv = [sys.executable, "-c",
+                "open(%r, 'a').write('ran\\n')" % marker]
+        return policy(argv=argv, cooldown_s=0, **overrides)
+
+    def marker_lines(self, marker):
+        if not os.path.exists(marker):
+            return 0
+        with open(marker, encoding="utf-8") as handle:
+            return len(handle.read().splitlines())
+
+    def test_first_execution_consumes_and_marks_ledger(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        plan = plan_with([reschedule()])
+        outcome = executor.execute_plan(
+            plan, policy=self.marker_policy(marker),
+            ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["executed"], 1)
+        pfp = executor.plan_fingerprint(plan)
+        self.assertEqual(outcome["plan_fingerprint"], pfp)
+        rows = self.read_ledger()
+        self.assertEqual([r["result"] for r in rows],
+                         ["plan_consumed", "executed"])
+        self.assertTrue(all(r["plan_fingerprint"] == pfp
+                            for r in rows))
+        self.assertEqual(self.marker_lines(marker), 1)
+
+    def test_replay_same_plan_rejected_zero_actions(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        plan = plan_with([reschedule()])
+        pol = self.marker_policy(marker)
+        executor.execute_plan(plan, policy=pol,
+                              ledger_path=self.ledger, now=NOW)
+        # cooldown_s=0 and still inside the freshness window: only
+        # single-consumption can block this replay.
+        outcome = executor.execute_plan(
+            plan, policy=pol, ledger_path=self.ledger, now=NOW + 10)
+        self.assertEqual(outcome["counts"]["executed"], 0)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        self.assertIn("already consumed",
+                      outcome["results"][0]["reason"])
+        self.assertEqual(self.marker_lines(marker), 1)
+        rows = self.read_ledger()
+        self.assertEqual(rows[-1]["result"], "rejected")
+        self.assertEqual(rows[-1]["plan_fingerprint"],
+                         executor.plan_fingerprint(plan))
+
+    def test_dry_run_does_not_consume_then_real_executes(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        plan = plan_with([reschedule()])
+        pol = self.marker_policy(marker)
+        outcome = executor.execute_plan(
+            plan, policy=pol, ledger_path=self.ledger,
+            dry_run=True, now=NOW)
+        self.assertEqual(outcome["counts"]["would_execute"], 1)
+        self.assertFalse(os.path.exists(self.ledger))
+        outcome = executor.execute_plan(
+            plan, policy=pol, ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["executed"], 1)
+        self.assertEqual(self.marker_lines(marker), 1)
+
+    def test_dry_run_of_consumed_plan_rejected_writes_nothing(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        plan = plan_with([reschedule()])
+        pol = self.marker_policy(marker)
+        executor.execute_plan(plan, policy=pol,
+                              ledger_path=self.ledger, now=NOW)
+        with open(self.ledger, "rb") as handle:
+            before = handle.read()
+        outcome = executor.execute_plan(
+            plan, policy=pol, ledger_path=self.ledger,
+            dry_run=True, now=NOW + 10)
+        self.assertEqual(outcome["counts"]["would_execute"], 0)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        with open(self.ledger, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_changed_plan_content_new_fingerprint_executes(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        pol = self.marker_policy(marker)
+        plan = plan_with([reschedule()])
+        executor.execute_plan(plan, policy=pol,
+                              ledger_path=self.ledger, now=NOW)
+        changed = plan_with([reschedule(episode=NOW - 300)])
+        changed["generated_at"] = NOW + 10
+        self.assertNotEqual(executor.plan_fingerprint(plan),
+                            executor.plan_fingerprint(changed))
+        outcome = executor.execute_plan(
+            changed, policy=pol, ledger_path=self.ledger,
+            now=NOW + 10)
+        self.assertEqual(outcome["counts"]["executed"], 1)
+        self.assertEqual(self.marker_lines(marker), 2)
+
+    def test_hook_failure_still_consumes_no_replay(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        argv = [sys.executable, "-c",
+                "open(%r, 'a').write('ran\\n'); "
+                "import sys; sys.exit(3)" % marker]
+        pol = policy(argv=argv, cooldown_s=0)
+        plan = plan_with([reschedule()])
+        outcome = executor.execute_plan(
+            plan, policy=pol, ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["failed"], 1)
+        outcome = executor.execute_plan(
+            plan, policy=pol, ledger_path=self.ledger, now=NOW + 10)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        self.assertIn("already consumed",
+                      outcome["results"][0]["reason"])
+        self.assertEqual(self.marker_lines(marker), 1)
+
+    def test_all_rejected_before_hook_does_not_consume(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        plan = plan_with([reschedule()])
+        outcome = executor.execute_plan(
+            plan, policy=policy(hooks={}, cooldown_s=0),
+            ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        self.assertNotIn("plan_consumed",
+                         [r["result"] for r in self.read_ledger()])
+        outcome = executor.execute_plan(
+            plan, policy=self.marker_policy(marker),
+            ledger_path=self.ledger, now=NOW + 10)
+        self.assertEqual(outcome["counts"]["executed"], 1)
+
+    def test_corrupt_ledger_fails_closed_zero_actions(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            handle.write('{"result": "executed"}\nnot json\n')
+        with self.assertRaises(ValueError):
+            executor.execute_plan(
+                plan_with([reschedule()]),
+                policy=self.marker_policy(marker),
+                ledger_path=self.ledger, now=NOW)
+        self.assertEqual(self.marker_lines(marker), 0)
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            handle.write('[1, 2]\n')
+        with self.assertRaises(ValueError):
+            executor.execute_plan(
+                plan_with([reschedule()]),
+                policy=self.marker_policy(marker),
+                ledger_path=self.ledger, now=NOW)
+        self.assertEqual(self.marker_lines(marker), 0)
+
+    def test_legacy_ledger_rows_tolerated(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        legacy = {"schema": "guardian-recovery-ledger/1",
+                  "action": "reschedule_unsent",
+                  "fingerprint": "abc123abc123",
+                  "subject": "lane:old", "result": "executed",
+                  "executed_at": NOW - 100000}
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(legacy) + "\n")
+        outcome = executor.execute_plan(
+            plan_with([reschedule()]),
+            policy=self.marker_policy(marker),
+            ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["executed"], 1)
+
+    def test_empty_plan_consumes_nothing(self):
+        outcome = executor.execute_plan(
+            plan_with([]), policy=policy(),
+            ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["planned"], 0)
+        self.assertFalse(os.path.exists(self.ledger))
 
 
 if __name__ == "__main__":
