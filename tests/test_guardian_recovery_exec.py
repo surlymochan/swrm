@@ -547,7 +547,9 @@ class RecoveryExecTests(unittest.TestCase):
             loser = exited[0]
             winner = procs[1] if loser is procs[0] else procs[0]
             self.assertIsNone(winner.poll())
-            self.assertEqual(self.marker_lines(marker), 1)
+            # Winner is in (or just entering) its first hook: at
+            # most one marker line so far, second action not run.
+            self.assertLessEqual(self.marker_lines(marker), 1)
         finally:
             with open(release, "w", encoding="utf-8") as handle:
                 handle.write("go\n")
