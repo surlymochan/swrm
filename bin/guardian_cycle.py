@@ -2,8 +2,9 @@
 """Guardian stages 12-13/18-20: cycle pipeline + supervision
 (M53/M54) with the opt-in fingerprint stage (M59, #402/#403), its
 outcomes recorded in the supervision history ledger (M60,
-#407/#408), and the opt-in plan-only recovery stage (M61,
-#412/#413).
+#407/#408), the opt-in plan-only recovery stage (M61,
+#412/#413), and the opt-in recovery-ledger audit stage (M67,
+#442/#443).
 
 One bounded cycle runs the producer chain that used to be four manual
 CLI invocations, in order:
@@ -35,11 +36,24 @@ CLI invocations, in order:
    like a corrupt policy. It executes nothing: no drain is
    cleared, nothing is killed, and the recovery executor is
    never invoked from here; then
-7. ``persist``   -- atomic state writes, snapshot last
+7. ``recovery_audit`` (opt-in, ``--recovery-audit-ledger``) --
+   the M66 read-only ledger audit
+   (``guardian_recovery_audit.audit_ledger``, in process, no
+   subprocess) over the recovery executor's ledger, so orphan
+   ``action_started`` rows (uncertain outcome), corrupt lines
+   and anomalies are visible every cycle instead of only when
+   an operator hand-runs the audit. Findings are visibility,
+   not failure: the cycle still completes, nothing is executed
+   or resolved, and no ledger row is written (the audit's lock
+   sidecar excepted, as in M66). An audit I/O error or lock
+   timeout fails the cycle fail-closed before persist, like
+   the fingerprint stage. A missing ledger is a clean empty
+   audit (``ledger_exists: false``) and creates nothing; then
+8. ``persist``   -- atomic state writes, snapshot last
 
-Without ``--fingerprint-registry`` / ``--recovery-policy`` the
-stage list, report keys and exit codes are exactly the M58
-behaviour. The recovery stage's timeline comes from gate ledgers,
+Without ``--fingerprint-registry`` / ``--recovery-policy`` /
+``--recovery-audit-ledger`` the stage list, report keys and
+exit codes are exactly the M58 behaviour. The recovery stage's timeline comes from gate ledgers,
 never synthesized from admission state (which carries no pause
 episodes or blocked counts); enabling it without a ledger, or
 giving ``--recovery-ledger`` / ``--recovery-prior`` /
@@ -67,7 +81,21 @@ snapshot are not persisted. The stage's timeout budget is
 legitimately long diagnosis hook is not killed by the plain
 per-stage budget; every other stage keeps ``stage_timeout``. When
 enabled, the report carries the scan summary under ``fingerprint``
-and the stage counts mirror its ``counts``.
+and the stage counts mirror its ``counts``. The recovery-audit
+stage (M67) follows the same shape: cooldown / lock-timeout
+passthrough via ``--recovery-audit-*`` options (giving any of
+them without ``--recovery-audit-ledger``, or an illegal value,
+is exit 2 before any cycle), a runtime audit failure
+(unreadable ledger, lock timeout) fails the cycle fail-closed
+with ``failed_stage`` ``recovery_audit`` and admission state /
+snapshot unpersisted, its timeout budget is
+``stage_timeout + lock timeout``, and when enabled the report
+carries a compact summary under ``recovery_audit`` (counts plus
+``findings`` / ``clean`` / ``ledger_exists`` booleans, no file
+paths, no orphan/anomaly lists) with the stage counts mirroring
+it. Findings alone never fail the cycle and never trigger any
+recovery action; resolving an orphan stays an operator decision
+outside this loop, and the executor is never invoked here.
 
 State directory layout (``--state-dir``)::
 
@@ -96,7 +124,11 @@ Safety semantics:
   compact counts (``fingerprint_counts``, M60) and the summary
   aggregates episode/hook totals plus last/max unresolved; ledgers
   written before M60 (or without the stage) summarize exactly as
-  before, with no fingerprint block. A stop
+  before, with no fingerprint block. Likewise a cycle whose
+  recovery-audit stage ran carries ``recovery_audit_counts``
+  (M67) and the summary aggregates cycles-with-findings plus
+  last/max ledger gauges under ``recovery_audit``; ledgers
+  without those counts summarize exactly as before. A stop
   file (default ``<state-dir>/stop``, never auto-cleared) or
   SIGINT/SIGTERM stops gracefully: the current cycle finishes,
   the wait between cycles is interruptible, and no half-written
@@ -206,6 +238,8 @@ admission_mod = _load_sibling("guardian_admission")
 fingerprint_mod = _load_sibling("guardian_fingerprint")
 timeline_mod = _load_sibling("guardian_timeline")
 recovery_mod = _load_sibling("guardian_recovery")
+recovery_audit_mod = _load_sibling("guardian_recovery_audit")
+recovery_exec_mod = _load_sibling("guardian_recovery_exec")
 
 
 class LockHeldError(RuntimeError):
@@ -440,6 +474,58 @@ def validate_recovery_config(policy_path=None, ledger_paths=None,
     }
 
 
+# ---------------------------------------------------------------------------
+# Recovery-audit stage config (M67, #443): opt-in, validated up front
+# ---------------------------------------------------------------------------
+
+def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
+                                   lock_timeout_seconds=None):
+    """Normalized recovery-audit config, or None when disabled.
+
+    ``ledger_path`` (``--recovery-audit-ledger``) is the opt-in
+    switch: the recovery executor's ledger to audit read-only each
+    cycle. Cooldown and lock timeout pass through to
+    ``guardian_recovery_audit.audit_ledger``; giving either
+    without the ledger is a configuration error, never silently
+    ignored. Values are validated here, before any cycle (the
+    lock timeout with the executor's own M64 validator, so the
+    bounds match the audit CLI exactly); ledger readability and
+    lock contention remain runtime stage failures (fail-closed).
+    A missing ledger is not an error: the audit reports it as a
+    clean empty ledger.
+    """
+    passthrough = {
+        "--recovery-audit-cooldown-s": cooldown_s,
+        "--recovery-audit-lock-timeout-seconds":
+            lock_timeout_seconds,
+    }
+    if ledger_path is None:
+        given = [name for name, value in passthrough.items()
+                 if value is not None]
+        if given:
+            raise ValueError(
+                "%s requires --recovery-audit-ledger: "
+                "recovery-audit options are never silently ignored"
+                % ", ".join(given))
+        return None
+    if not isinstance(ledger_path, str) or not ledger_path.strip():
+        raise ValueError(
+            "--recovery-audit-ledger must be a non-empty path")
+    if cooldown_s is not None and (not _finite(cooldown_s)
+                                   or cooldown_s < 0):
+        raise ValueError(
+            "--recovery-audit-cooldown-s must be a finite number "
+            ">= 0")
+    return {
+        "ledger_path": ledger_path,
+        "cooldown_s": (float(cooldown_s)
+                       if cooldown_s is not None else None),
+        "lock_timeout_seconds":
+            recovery_exec_mod.validate_lock_timeout(
+                lock_timeout_seconds),
+    }
+
+
 def _load_recovery_json(path, what):
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
@@ -637,6 +723,81 @@ def _summarize_recovery(cycles):
     }
 
 
+# Recovery-audit count keys recorded per supervised cycle (M67):
+# the audit's ledger gauges plus findings as 0/1. These are
+# snapshots of ledger state each cycle, not per-cycle events, so
+# the summary reports last/max gauges and cycles-with-findings
+# rather than summing the same orphan once per cycle.
+RECOVERY_AUDIT_GAUGE_KEYS = ("rows", "corrupt_lines", "orphans",
+                             "anomalies", "plans_consumed",
+                             "paired_results", "legacy_results")
+RECOVERY_AUDIT_COUNT_KEYS = RECOVERY_AUDIT_GAUGE_KEYS + ("findings",)
+
+
+def recovery_audit_counts_of(report):
+    """Compact recovery-audit counts from a cycle report, or None.
+
+    Only the summary's integer ``counts`` plus ``findings`` as 0/1
+    are kept (bounded ledger lines: no orphan/anomaly lists). A
+    report without the stage -- default mode, or a cycle that
+    failed before/at recovery_audit -- yields None and its
+    history line stays exactly as pre-M67.
+    """
+    summary = report.get("recovery_audit")
+    if not isinstance(summary, dict):
+        return None
+    counts = summary.get("counts")
+    if not isinstance(counts, dict):
+        return None
+    cleaned = {}
+    for key in RECOVERY_AUDIT_GAUGE_KEYS:
+        value = _clean_count(counts.get(key))
+        if value is not None:
+            cleaned[key] = value
+    findings = summary.get("findings")
+    if isinstance(findings, bool):
+        cleaned["findings"] = 1 if findings else 0
+    return cleaned or None
+
+
+def _summarize_recovery_audit(cycles):
+    """Recovery-audit aggregate over cycle entries, or None.
+
+    None when no entry carries ``recovery_audit_counts`` so
+    pre-M67 ledgers summarize byte-identically. Malformed
+    hand-edited fields are ignored per-field, never crash the
+    readback.
+    """
+    rows = []
+    for entry in cycles:
+        counts = entry.get("recovery_audit_counts")
+        if not isinstance(counts, dict):
+            continue
+        cleaned = {}
+        for key in RECOVERY_AUDIT_COUNT_KEYS:
+            value = _clean_count(counts.get(key))
+            if value is not None:
+                cleaned[key] = value
+        if cleaned:
+            rows.append(cleaned)
+    if not rows:
+        return None
+    last = {key: rows[-1][key] for key in RECOVERY_AUDIT_GAUGE_KEYS
+            if key in rows[-1]}
+    maximum = {}
+    for key in RECOVERY_AUDIT_GAUGE_KEYS:
+        values = [row[key] for row in rows if key in row]
+        if values:
+            maximum[key] = max(values)
+    return {
+        "cycles": len(rows),
+        "cycles_with_findings": sum(row.get("findings", 0)
+                                    for row in rows),
+        "last": last,
+        "max": maximum,
+    }
+
+
 def summarize_history(entries):
     """Aggregate readback over ledger entries (pure, no I/O)."""
     cycles = [e for e in entries if e.get("kind") == "cycle"]
@@ -673,6 +834,9 @@ def summarize_history(entries):
     recovery = _summarize_recovery(cycles)
     if recovery is not None:
         summary["recovery"] = recovery
+    recovery_audit = _summarize_recovery_audit(cycles)
+    if recovery_audit is not None:
+        summary["recovery_audit"] = recovery_audit
     return summary
 
 
@@ -840,7 +1004,8 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                       disk_path, cpu_window, thresholds, sources,
                       max_subjects, stage_timeout, cycle_now,
                       monotonic_fn, sample_fn, cycle_index,
-                      fingerprint=None, recovery=None):
+                      fingerprint=None, recovery=None,
+                      recovery_audit=None):
     paths = {name: os.path.join(state_dir, name) for name in
              (SNAPSHOT_NAME, INVENTORY_NAME, OBSERVATIONS_NAME,
               ADMISSION_STATE_NAME, REPORT_NAME)}
@@ -1075,7 +1240,55 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                  "planned_at": action["planned_at"]}
                 for action in plan["actions"])
 
-        # 7. Persist: only a fully successful cycle writes state,
+        # 7. Recovery audit (opt-in, M67): read-only visibility
+        # over the recovery executor's ledger, reusing the M66
+        # audit in process. Findings (orphan / corrupt / anomaly)
+        # are reported, never acted on: the cycle still completes,
+        # no orphan is resolved, no ledger row is written, and the
+        # executor is never invoked. An audit I/O error or lock
+        # timeout raises here and fails the cycle fail-closed
+        # before persist, so admission state/snapshot keep their
+        # previous good values. The budget adds the bounded lock
+        # wait on top of the plain stage timeout, like the
+        # fingerprint stage. The report summary is compact counts
+        # plus booleans only: no file paths, no orphan lists.
+        if recovery_audit is not None:
+            def do_recovery_audit():
+                audit = recovery_audit_mod.audit_ledger(
+                    recovery_audit["ledger_path"], now=cycle_now,
+                    cooldown_s=recovery_audit["cooldown_s"],
+                    lock_timeout_seconds=
+                    recovery_audit["lock_timeout_seconds"])
+                audit_counts = audit["counts"]
+                counts = {key: audit_counts[key]
+                          for key in RECOVERY_AUDIT_GAUGE_KEYS}
+                findings = not audit["clean"]
+                summary = {
+                    "schema": "guardian-recovery-audit-summary/1",
+                    "ledger_exists": audit["ledger_exists"],
+                    "clean": audit["clean"],
+                    "findings": findings,
+                    "counts": counts,
+                }
+                ages = [orphan["age_s"] for orphan in audit["orphans"]
+                        if _finite(orphan.get("age_s"))]
+                summary["oldest_orphan_age_s"] = (
+                    max(ages) if ages else None)
+                if recovery_audit["cooldown_s"] is not None:
+                    summary["orphans_still_cooling"] = sum(
+                        1 for orphan in audit["orphans"]
+                        if orphan.get("still_cooling") is True)
+                stage_counts = dict(counts)
+                stage_counts["findings"] = findings
+                stage_counts["ledger_exists"] = audit["ledger_exists"]
+                return summary, stage_counts
+            audit_summary = run_stage(
+                "recovery_audit", do_recovery_audit,
+                timeout=stage_timeout
+                + recovery_audit["lock_timeout_seconds"])
+            report["recovery_audit"] = audit_summary
+
+        # 8. Persist: only a fully successful cycle writes state,
         # snapshot last so a persist failure keeps the old snapshot.
         def do_persist():
             written = []
@@ -1153,7 +1366,10 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               fingerprint_hook_runner=None,
               recovery_policy=None, recovery_ledgers=None,
               recovery_prior=None, recovery_work_items=None,
-              recovery_plan_out=None):
+              recovery_plan_out=None,
+              recovery_audit_ledger=None,
+              recovery_audit_cooldown_s=None,
+              recovery_audit_lock_timeout_seconds=None):
     """Run one cycle under the lock; returns the cycle report dict.
 
     Stage failures are reported (``status: "failed"``), not raised;
@@ -1174,6 +1390,10 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
         prior_path=recovery_prior,
         work_items_path=recovery_work_items,
         plan_out_path=recovery_plan_out)
+    recovery_audit = validate_recovery_audit_config(
+        ledger_path=recovery_audit_ledger,
+        cooldown_s=recovery_audit_cooldown_s,
+        lock_timeout_seconds=recovery_audit_lock_timeout_seconds)
     subjects = _prepare(state_dir, subjects, host_id)
     if drains_path is None:
         drains_path = os.path.join(state_dir, DRAINS_NAME)
@@ -1188,7 +1408,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
             clamp_stage_timeout(stage_timeout), cycle_now,
             monotonic_fn or time.monotonic,
             sample_fn or host_sample.sample_host, cycle_index,
-            fingerprint=fingerprint, recovery=recovery)
+            fingerprint=fingerprint, recovery=recovery,
+            recovery_audit=recovery_audit)
     finally:
         release_lock(lock_path, token)
 
@@ -1218,9 +1439,16 @@ def _loop_context(state_dir, cycle_kwargs):
         prior_path=cycle_kwargs.pop("recovery_prior", None),
         work_items_path=cycle_kwargs.pop("recovery_work_items", None),
         plan_out_path=cycle_kwargs.pop("recovery_plan_out", None))
+    recovery_audit = validate_recovery_audit_config(
+        ledger_path=cycle_kwargs.pop("recovery_audit_ledger", None),
+        cooldown_s=cycle_kwargs.pop("recovery_audit_cooldown_s",
+                                    None),
+        lock_timeout_seconds=cycle_kwargs.pop(
+            "recovery_audit_lock_timeout_seconds", None))
     return {
         "fingerprint": fingerprint,
         "recovery": recovery,
+        "recovery_audit": recovery_audit,
         "subjects": _prepare(state_dir,
                              cycle_kwargs.pop("subjects", None),
                              host_id),
@@ -1248,7 +1476,8 @@ def _execute_cycle(state_dir, ctx, cycle_now, index):
         kwargs.get("max_subjects", inventory_mod.MAX_SUBJECTS),
         ctx["stage_timeout"], cycle_now, ctx["monotonic_fn"],
         ctx["sample_fn"], index, fingerprint=ctx["fingerprint"],
-        recovery=ctx["recovery"])
+        recovery=ctx["recovery"],
+        recovery_audit=ctx["recovery_audit"])
 
 
 def _base_now(now, now_fn):
@@ -1421,6 +1650,14 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
             rec_counts = recovery_counts_of(report)
             if rec_counts is not None:
                 history_entry["recovery_counts"] = rec_counts
+            # M67: same for the read-only recovery-audit stage
+            # (compact integer counts only). Absent stage =>
+            # absent key, pre-M67 line shape unchanged. Findings
+            # do not fail the cycle, so a findings cycle records
+            # status ok with findings=1 here.
+            audit_counts = recovery_audit_counts_of(report)
+            if audit_counts is not None:
+                history_entry["recovery_audit_counts"] = audit_counts
             append_history(history_path, history_entry)
             if limit_hit:
                 stop_reason = "max_consecutive_failures"
@@ -1492,9 +1729,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
     parser = argparse.ArgumentParser(
         prog="guardian_cycle",
         description="Guardian cycle pipeline + supervision "
-                    "(M53/M54, fingerprint M59, recovery M61): "
+                    "(M53/M54, fingerprint M59, recovery M61, "
+                    "recovery audit M67): "
                     "sample -> inventory -> observe -> admission "
-                    "-> [fingerprint] -> [recovery] -> persist, "
+                    "-> [fingerprint] -> [recovery] "
+                    "-> [recovery_audit] -> persist, "
                     "bounded, "
                     "lock-guarded, atomic, fail-closed. "
                     "--loop supervises continuously "
@@ -1646,6 +1885,34 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                              "--recovery-policy; unset: no plan "
                              "file, behaviour unchanged. The "
                              "executor is never invoked here")
+    parser.add_argument("--recovery-audit-ledger",
+                        help="opt-in recovery-audit stage (M67): "
+                             "recovery executor ledger JSONL to "
+                             "audit read-only each cycle after "
+                             "admission (and fingerprint/recovery), "
+                             "before persist; orphan/corrupt/"
+                             "anomaly findings land in the report "
+                             "and history as compact counts and "
+                             "never fail the cycle, resolve "
+                             "anything, or write ledger rows. An "
+                             "unreadable ledger or lock timeout "
+                             "fails the cycle and keeps the "
+                             "previous admission state/snapshot; "
+                             "a missing ledger is a clean empty "
+                             "audit. Unset: no audit stage, "
+                             "behaviour unchanged. The executor "
+                             "is never invoked here")
+    parser.add_argument("--recovery-audit-cooldown-s", type=float,
+                        help="cooldown seconds used to report how "
+                             "many orphans are still cooling; "
+                             "requires --recovery-audit-ledger")
+    parser.add_argument(
+        "--recovery-audit-lock-timeout-seconds", type=float,
+        help="bounded wait for the audit snapshot lock "
+             "(default %g, range [0, %g]); requires "
+             "--recovery-audit-ledger"
+             % (recovery_exec_mod.DEFAULT_LOCK_TIMEOUT_S,
+                recovery_exec_mod.MAX_LOCK_TIMEOUT_S))
     parser.add_argument("--now", type=float,
                         help="epoch seconds override for cycle 0 "
                              "(testing/replay)")
@@ -1708,6 +1975,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             prior_path=args.recovery_prior,
             work_items_path=args.recovery_work_items,
             plan_out_path=args.recovery_plan_out)
+        validate_recovery_audit_config(
+            ledger_path=args.recovery_audit_ledger,
+            cooldown_s=args.recovery_audit_cooldown_s,
+            lock_timeout_seconds=
+            args.recovery_audit_lock_timeout_seconds)
     except ValueError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
         return 2
@@ -1755,7 +2027,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         recovery_ledgers=args.recovery_ledger,
         recovery_prior=args.recovery_prior,
         recovery_work_items=args.recovery_work_items,
-        recovery_plan_out=args.recovery_plan_out)
+        recovery_plan_out=args.recovery_plan_out,
+        recovery_audit_ledger=args.recovery_audit_ledger,
+        recovery_audit_cooldown_s=args.recovery_audit_cooldown_s,
+        recovery_audit_lock_timeout_seconds=
+        args.recovery_audit_lock_timeout_seconds)
     try:
         if args.loop:
             stop_flag = {"requested": False}
