@@ -75,9 +75,10 @@ class RecoveryExecTests(unittest.TestCase):
             ledger_path=self.ledger, now=NOW)
         self.assertEqual(outcome["counts"]["executed"], 1)
         rows = self.read_ledger()
-        self.assertEqual(len(rows), 2)  # M63 marker + action row
+        self.assertEqual(len(rows), 3)  # marker + started + action row
+        self.assertEqual(rows[1]["result"], "action_started")
         self.assertEqual(rows[0]["result"], "plan_consumed")
-        row = rows[1]
+        row = rows[2]
         for field in ("action", "fingerprint", "subject", "result",
                       "duration_s", "executed_at"):
             self.assertIn(field, row)
@@ -168,7 +169,7 @@ class RecoveryExecTests(unittest.TestCase):
             ledger_path=self.ledger, now=NOW + 60)
         self.assertEqual(outcome["results"][0]["result"], "rejected")
         self.assertIn("cooldown", outcome["results"][0]["reason"])
-        self.assertEqual(len(self.read_ledger()), 3)
+        self.assertEqual(len(self.read_ledger()), 4)
 
     def test_shell_metachar_subject_is_single_argv_no_injection(self):
         marker = os.path.join(self.tmp.name, "pwned")
@@ -203,7 +204,7 @@ class RecoveryExecTests(unittest.TestCase):
             plan_with([reschedule()]), policy=pol,
             ledger_path=self.ledger, now=NOW)
         self.assertEqual(outcome["results"][0]["result"], "timeout")
-        self.assertEqual(len(self.read_ledger()), 2)
+        self.assertEqual(len(self.read_ledger()), 3)
 
     def test_failure_recorded_not_retried(self):
         argv = [sys.executable, "-c", "import sys; sys.exit(3)"]
@@ -213,7 +214,7 @@ class RecoveryExecTests(unittest.TestCase):
         row = outcome["results"][0]
         self.assertEqual(row["result"], "failed")
         self.assertEqual(row["exit_code"], 3)
-        self.assertEqual(len(self.read_ledger()), 2)
+        self.assertEqual(len(self.read_ledger()), 3)
 
     def test_dry_run_executes_nothing_writes_no_ledger(self):
         marker = os.path.join(self.tmp.name, "ran")
@@ -268,11 +269,11 @@ class RecoveryExecTests(unittest.TestCase):
         rc = executor.main(["--plan", plan_path, "--policy", policy_path,
                             "--ledger", self.ledger, "--now", str(NOW)])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(self.read_ledger()), 2)
+        self.assertEqual(len(self.read_ledger()), 3)
         rc = executor.main(["--plan", plan_path,
                             "--ledger", self.ledger, "--now", str(NOW)])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(self.read_ledger()), 2)
+        self.assertEqual(len(self.read_ledger()), 3)
 
     # M62 plan freshness gate
     def test_stale_plan_rejected_and_recorded(self):
@@ -359,7 +360,8 @@ class RecoveryExecTests(unittest.TestCase):
         self.assertEqual(outcome["plan_fingerprint"], pfp)
         rows = self.read_ledger()
         self.assertEqual([r["result"] for r in rows],
-                         ["plan_consumed", "executed"])
+                         ["plan_consumed", "action_started",
+                          "executed"])
         self.assertTrue(all(r["plan_fingerprint"] == pfp
                             for r in rows))
         self.assertEqual(self.marker_lines(marker), 1)
@@ -664,7 +666,9 @@ class RecoveryExecTests(unittest.TestCase):
         @contextlib.contextmanager
         def flaky_lock(path, timeout=None):
             calls.append(path)
-            if len(calls) == 1:
+            # Lock calls: 1 decision+marker, 2 action_started
+            # write-ahead, 3 result append (M65) -- fail the third.
+            if len(calls) <= 2:
                 with real_lock(path, timeout):
                     yield path + ".lock"
             else:
@@ -683,10 +687,135 @@ class RecoveryExecTests(unittest.TestCase):
         self.assertIn("result rows were not appended",
                       str(ctx.exception))
         # Hook ran and consumption is durable (no replay possible);
-        # only the result rows are missing.
+        # the started row is durable, only the result row missing.
         self.assertEqual(self.marker_lines(marker), 1)
         self.assertEqual([r["result"] for r in self.read_ledger()],
+                         ["plan_consumed", "action_started"])
+
+    # M65 crash durability (#433)
+    def test_row_order_marker_rejected_started_result(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        bad = reschedule("lane:lane-9")
+        bad["fingerprint"] = "0" * 12
+        plan = plan_with([reschedule("lane:lane-1"), bad,
+                          reschedule("lane:lane-2")])
+        outcome = executor.execute_plan(
+            plan, policy=self.marker_policy(marker),
+            ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["executed"], 2)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        rows = self.read_ledger()
+        self.assertEqual(
+            [r["result"] for r in rows],
+            ["plan_consumed", "rejected", "action_started",
+             "executed", "action_started", "executed"])
+        started = [r for r in rows if r["result"] == "action_started"]
+        self.assertEqual([r["subject"] for r in started],
+                         ["lane:lane-1", "lane:lane-2"])
+        self.assertTrue(all(r["argv"] for r in started))
+        self.assertEqual(self.marker_lines(marker), 2)
+
+    def test_started_without_result_counts_for_cooldown(self):
+        # Simulate an executor killed mid-hook: marker + started,
+        # no result row. The same fingerprint must stay in
+        # cooldown for a freshly minted plan.
+        marker = os.path.join(self.tmp.name, "ran")
+        entry = reschedule()
+        rows = [
+            {"schema": executor.LEDGER_SCHEMA, "action": None,
+             "fingerprint": None, "plan_fingerprint": "deadbeef",
+             "subject": None, "work_item": None,
+             "executed_at": NOW, "duration_s": 0.0,
+             "exit_code": None, "result": "plan_consumed",
+             "reason": "fixture"},
+            {"schema": executor.LEDGER_SCHEMA,
+             "action": entry["action"],
+             "fingerprint": entry["fingerprint"],
+             "plan_fingerprint": "deadbeef",
+             "subject": entry["subject"], "work_item": None,
+             "executed_at": NOW, "duration_s": 0.0,
+             "exit_code": None, "result": "action_started",
+             "reason": "fixture"}]
+        with open(self.ledger, "w", encoding="utf-8") as handle:
+            for row in rows:
+                handle.write(json.dumps(row) + "\n")
+        fresh = plan_with([reschedule()])
+        fresh["generated_at"] = NOW + 60
+        outcome = executor.execute_plan(
+            fresh, policy=policy(argv=[sys.executable, "-c",
+                                       "open(%r, 'a').write('x')"
+                                       % marker]),
+            ledger_path=self.ledger, now=NOW + 60)
+        self.assertEqual(outcome["counts"]["executed"], 0)
+        self.assertEqual(outcome["results"][0]["result"], "rejected")
+        self.assertIn("cooldown", outcome["results"][0]["reason"])
+        self.assertEqual(self.marker_lines(marker), 0)
+
+    def test_started_append_failure_runs_zero_hooks(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        real_lock = executor.ledger_lock
+        calls = []
+
+        @contextlib.contextmanager
+        def flaky_lock(path, timeout=None):
+            calls.append(path)
+            if len(calls) == 1:
+                with real_lock(path, timeout):
+                    yield path + ".lock"
+            else:
+                raise executor.LedgerLockTimeout(
+                    "recovery ledger lock %s.lock is held" % path)
+
+        plan = plan_with([reschedule("lane:lane-1"),
+                          reschedule("lane:lane-2")])
+        with unittest.mock.patch.object(executor, "ledger_lock",
+                                        flaky_lock):
+            with self.assertRaises(executor.LedgerLockTimeout) as ctx:
+                executor.execute_plan(
+                    plan, policy=self.marker_policy(marker),
+                    ledger_path=self.ledger, now=NOW)
+        self.assertIn("action_started write-ahead failed",
+                      str(ctx.exception))
+        self.assertEqual(self.marker_lines(marker), 0)
+        self.assertEqual([r["result"] for r in self.read_ledger()],
                          ["plan_consumed"])
+
+    def test_result_append_failure_stops_later_hooks(self):
+        marker = os.path.join(self.tmp.name, "ran")
+        real_lock = executor.ledger_lock
+        calls = []
+
+        @contextlib.contextmanager
+        def flaky_lock(path, timeout=None):
+            calls.append(path)
+            if len(calls) <= 2:
+                with real_lock(path, timeout):
+                    yield path + ".lock"
+            else:
+                raise executor.LedgerLockTimeout(
+                    "recovery ledger lock %s.lock is held" % path)
+
+        plan = plan_with([reschedule("lane:lane-1"),
+                          reschedule("lane:lane-2")])
+        with unittest.mock.patch.object(executor, "ledger_lock",
+                                        flaky_lock):
+            with self.assertRaises(executor.LedgerLockTimeout):
+                executor.execute_plan(
+                    plan, policy=self.marker_policy(marker),
+                    ledger_path=self.ledger, now=NOW)
+        # First hook ran, second never started.
+        self.assertEqual(self.marker_lines(marker), 1)
+        self.assertEqual([r["result"] for r in self.read_ledger()],
+                         ["plan_consumed", "action_started"])
+
+    def test_all_rejected_recorded_immediately_no_marker(self):
+        outcome = executor.execute_plan(
+            plan_with([reschedule()]),
+            policy=policy(hooks={}, cooldown_s=0),
+            ledger_path=self.ledger, now=NOW)
+        self.assertEqual(outcome["counts"]["rejected"], 1)
+        self.assertEqual([r["result"] for r in self.read_ledger()],
+                         ["rejected"])
 
     def test_corrupt_ledger_releases_lock(self):
         with open(self.ledger, "w", encoding="utf-8") as handle:
