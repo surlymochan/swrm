@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Guardian stage 25: recovery ledger audit and orphan
+reconciliation (M66, #437).
+
+M65 made a crashed executor leave a truthful ledger -- a
+``plan_consumed`` marker, a started/result pair per finished hook,
+and one orphan ``action_started`` whose outcome is uncertain --
+while planned actions that never started leave no row at all.
+Until now nothing could answer the operator's next questions
+without hand-grepping JSONL: which action is uncertain, how long
+is it still cooling down, which planned actions never started,
+and is the ledger itself intact (corrupt lines, duplicate plan
+consumption, results with no started row)? A corrupt line makes
+the executor fail closed with a single line number and no view
+of the rest of the ledger.
+
+This tool is that read-only reconciliation:
+
+- Parses the whole ledger; corrupt lines (non-JSON / non-object)
+  are collected with line numbers and parsing continues, so one
+  torn line does not hide the state of every other row. The
+  executor's own fail-closed behaviour is unchanged.
+- Pairs ``action_started`` rows with result rows
+  (``executed`` / ``failed`` / ``timeout``) FIFO by
+  ``(plan_fingerprint, fingerprint)``; unmatched started rows are
+  orphans, reported with subject, action, fingerprints, age and,
+  when ``--cooldown-s`` is given, ``cooldown_until`` /
+  ``still_cooling``. An orphan means the hook may or may not
+  have run; this tool never resolves one and never writes a
+  fabricated result row -- that decision stays with the operator.
+- Classifies anomalies: duplicate ``plan_consumed`` for one plan,
+  a consumed plan with no other rows (crash between the marker
+  and the first started row), unknown ``result`` values, rows
+  missing the fields their type requires, timestamps going
+  backwards, and result rows with no started row. Pre-M65 legacy
+  result rows are not false positives: a result row older than
+  the ledger's first ``action_started`` (or any result row in a
+  ledger with no started rows at all) is counted as legacy.
+- With ``--plan``, cross-checks one minted plan against the
+  ledger: per planned action ``executed`` / ``failed`` /
+  ``timeout`` / ``rejected`` / ``orphan_started`` /
+  ``never_started`` (the M65 crash case: planned, no row at
+  all), whether the plan's consumption marker is present, and
+  ledger actions for that plan that are not in the plan.
+
+Read-only: no ledger rows are written, no hooks run, nothing is
+retried or resolved. The snapshot is read under the M64 ledger
+lock (bounded ``--lock-timeout-seconds``) so a concurrent
+executor's append cannot tear the read; like ``--dry-run`` this
+may create the ``<ledger>.lock`` sidecar. A missing ledger is a
+clean empty audit with ``ledger_exists: false`` (no directories
+or lock files are created for it). Exit codes: 0 clean, 1
+findings (orphans, corrupt lines, anomalies, or -- with
+``--plan`` -- never-started / extra actions), 2 usage or I/O
+error including lock timeout.
+
+Stdlib only, no network, no LLM. New standalone entry like the
+planner and executor; no existing subcommand signature, CLI
+name, bin path, ``OPENSWARM_*`` variable or SKILL contract
+changes, and the supervision loop never invokes the executor or
+this audit automatically.
+"""
+
+import argparse
+import collections
+import json
+import math
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import guardian_recovery as planner  # noqa: E402
+import guardian_recovery_exec as executor  # noqa: E402
+
+SCHEMA = "guardian-recovery-audit/1"
+RESULT_RESULTS = ("executed", "failed", "timeout")
+KNOWN_RESULTS = RESULT_RESULTS + (
+    "rejected", "plan_consumed", "action_started")
+PREVIEW_CHARS = 80
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) \
+        and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _parse_ledger(ledger_path):
+    """(rows, corrupt, blank_lines); rows carry ``_line`` numbers.
+
+    Corrupt lines are collected, never raised: reporting the rest
+    of the ledger is the point of the audit (the executor still
+    fails closed on the same file).
+    """
+    rows = []
+    corrupt = []
+    blank = 0
+    with open(ledger_path, encoding="utf-8") as handle:
+        for lineno, raw in enumerate(handle, 1):
+            line = raw.strip()
+            if not line:
+                blank += 1
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                corrupt.append({"line": lineno, "kind": "not_json",
+                                "preview": line[:PREVIEW_CHARS]})
+                continue
+            if not isinstance(entry, dict):
+                corrupt.append({"line": lineno, "kind": "not_object",
+                                "preview": line[:PREVIEW_CHARS]})
+                continue
+            entry = dict(entry)
+            entry["_line"] = lineno
+            rows.append(entry)
+    return rows, corrupt, blank
+
+
+def _row_ref(row):
+    return {"line": row["_line"], "result": row.get("result"),
+            "action": row.get("action"), "subject": row.get("subject"),
+            "fingerprint": row.get("fingerprint"),
+            "plan_fingerprint": row.get("plan_fingerprint"),
+            "executed_at": row.get("executed_at")}
+
+
+def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
+               plan=None):
+    """Reconcile parsed ledger rows. Pure; no I/O."""
+    anomalies = []
+    counts = collections.Counter()
+    first_started_at = None
+    for row in rows:
+        result = row.get("result")
+        counts[result if isinstance(result, str) else "<missing>"] += 1
+        if result == "action_started" and _is_number(
+                row.get("executed_at")):
+            ts = float(row["executed_at"])
+            if first_started_at is None or ts < first_started_at:
+                first_started_at = ts
+
+    # Field-shape and ordering anomalies.
+    previous_ts = None
+    for row in rows:
+        result = row.get("result")
+        ts = row.get("executed_at")
+        if result not in KNOWN_RESULTS:
+            anomalies.append(dict(_row_ref(row), kind="unknown_result"))
+        if not _is_number(ts):
+            anomalies.append(
+                dict(_row_ref(row), kind="missing_executed_at"))
+        else:
+            if previous_ts is not None and float(ts) < previous_ts:
+                anomalies.append(dict(
+                    _row_ref(row), kind="timestamp_regression",
+                    previous_executed_at=previous_ts))
+            previous_ts = float(ts)
+        if result in ("action_started",) + RESULT_RESULTS + ("rejected",):
+            if not row.get("fingerprint") or not row.get("subject") \
+                    or not row.get("action"):
+                anomalies.append(
+                    dict(_row_ref(row), kind="missing_action_fields"))
+        if result == "plan_consumed" and not row.get("plan_fingerprint"):
+            anomalies.append(
+                dict(_row_ref(row), kind="missing_plan_fingerprint"))
+
+    # Plan consumption markers.
+    consumed = {}
+    rows_by_plan = collections.Counter()
+    for row in rows:
+        pfp = row.get("plan_fingerprint")
+        if pfp:
+            rows_by_plan[pfp] += 1
+        if row.get("result") == "plan_consumed" and pfp:
+            if pfp in consumed:
+                anomalies.append(dict(
+                    _row_ref(row), kind="duplicate_plan_consumed",
+                    first_line=consumed[pfp]))
+            else:
+                consumed[pfp] = row["_line"]
+    for pfp, line in sorted(consumed.items()):
+        if rows_by_plan[pfp] == 1:
+            anomalies.append({
+                "line": line, "result": "plan_consumed", "action": None,
+                "subject": None, "fingerprint": None,
+                "plan_fingerprint": pfp, "executed_at": None,
+                "kind": "consumed_without_actions"})
+
+    # FIFO pairing of started -> result by (plan, action) identity.
+    pending = collections.defaultdict(collections.deque)
+    legacy_results = 0
+    paired = 0
+    for row in rows:
+        result = row.get("result")
+        key = (row.get("plan_fingerprint"), row.get("fingerprint"))
+        if result == "action_started":
+            pending[key].append(row)
+        elif result in RESULT_RESULTS:
+            if pending.get(key):
+                pending[key].popleft()
+                paired += 1
+            elif first_started_at is None or (
+                    _is_number(row.get("executed_at"))
+                    and float(row["executed_at"]) < first_started_at):
+                legacy_results += 1
+            else:
+                anomalies.append(
+                    dict(_row_ref(row), kind="result_without_started"))
+
+    orphans = []
+    for queue in pending.values():
+        for row in queue:
+            started_at = row.get("executed_at")
+            orphan = dict(_row_ref(row), argv=row.get("argv"))
+            orphan["started_at"] = started_at
+            orphan["age_s"] = round(now - float(started_at), 3) \
+                if _is_number(started_at) else None
+            if cooldown_s is not None and _is_number(started_at):
+                until = float(started_at) + cooldown_s
+                orphan["cooldown_until"] = until
+                orphan["still_cooling"] = now < until
+            orphan["note"] = ("hook may or may not have run; outcome "
+                              "uncertain, not auto-resolved")
+            orphans.append(orphan)
+    orphans.sort(key=lambda item: item["line"])
+
+    report = {
+        "schema": SCHEMA,
+        "generated_at": now,
+        "counts": {"rows": len(rows), "blank_lines": blank_lines,
+                   "corrupt_lines": len(corrupt),
+                   "by_result": dict(sorted(counts.items())),
+                   "plans_consumed": len(consumed),
+                   "paired_results": paired,
+                   "legacy_results": legacy_results,
+                   "orphans": len(orphans),
+                   "anomalies": len(anomalies)},
+        "corrupt": corrupt,
+        "orphans": orphans,
+        "anomalies": anomalies,
+    }
+
+    if plan is not None:
+        report["plan_check"] = _plan_check(rows, plan, orphans)
+    findings = bool(corrupt or orphans or anomalies) or (
+        plan is not None and (
+            report["plan_check"]["never_started"]
+            or report["plan_check"]["extra_actions"]
+            or report["plan_check"]["missing_consumption_marker"]))
+    report["clean"] = not findings
+    return report
+
+
+def _plan_check(rows, plan, orphans):
+    """Cross-check one minted plan against ledger rows for it."""
+    if not isinstance(plan, dict) or plan.get("schema") != planner.SCHEMA:
+        raise ValueError("plan schema must be %r" % planner.SCHEMA)
+    actions = plan.get("actions")
+    if not isinstance(actions, list):
+        raise ValueError("plan actions must be a list")
+    pfp = executor.plan_fingerprint(plan)
+    orphan_lines = {orphan["line"] for orphan in orphans}
+    # Multiset of this plan's ledger rows by action fingerprint.
+    by_fingerprint = collections.defaultdict(list)
+    plan_consumed = False
+    for row in rows:
+        if row.get("plan_fingerprint") != pfp:
+            continue
+        if row.get("result") == "plan_consumed":
+            plan_consumed = True
+        elif row.get("fingerprint"):
+            by_fingerprint[row["fingerprint"]].append(row)
+
+    checked = []
+    never_started = []
+    planned_fingerprints = collections.Counter()
+    for entry in actions:
+        if not isinstance(entry, dict):
+            raise ValueError("plan action malformed: %r" % (entry,))
+        fingerprint = entry.get("fingerprint")
+        planned_fingerprints[fingerprint] += 1
+        plan_rows = by_fingerprint.get(fingerprint, [])
+        results = [r["result"] for r in plan_rows
+                   if r.get("result") in RESULT_RESULTS]
+        started = [r for r in plan_rows
+                   if r.get("result") == "action_started"]
+        if results:
+            status = results[-1]
+        elif any(r["_line"] in orphan_lines for r in started):
+            status = "orphan_started"
+        elif any(r.get("result") == "rejected" for r in plan_rows):
+            status = "rejected"
+        elif started:
+            status = "orphan_started"
+        else:
+            status = "never_started"
+        item = {"subject": entry.get("subject"),
+                "action": entry.get("action"),
+                "fingerprint": fingerprint, "status": status,
+                "ledger_lines": [r["_line"] for r in plan_rows]}
+        checked.append(item)
+        if status == "never_started":
+            never_started.append(item)
+
+    extra = []
+    for fingerprint, plan_rows in sorted(by_fingerprint.items()):
+        if planned_fingerprints.get(fingerprint, 0) == 0:
+            extra.extend(_row_ref(row) for row in plan_rows)
+    ran = any(r.get("result") in ("action_started",) + RESULT_RESULTS
+               for plan_rows in by_fingerprint.values()
+               for r in plan_rows)
+    return {"plan_fingerprint": pfp, "plan_consumed": plan_consumed,
+            "missing_consumption_marker": ran and not plan_consumed,
+            "actions": checked, "never_started": never_started,
+            "extra_actions": extra}
+
+
+def audit_ledger(ledger_path, now=None, cooldown_s=None, plan=None,
+                 lock_timeout_seconds=None):
+    """Audit one ledger file read-only. Returns the report dict.
+
+    Raises ValueError for malformed plan/cooldown/lock values and
+    ``executor.LedgerLockTimeout`` when the snapshot lock cannot
+    be acquired; OSError propagates for unreadable files.
+    """
+    if now is None:
+        now = time.time()
+    if cooldown_s is not None and (not _is_number(cooldown_s)
+                                   or cooldown_s < 0):
+        raise ValueError("cooldown must be a finite number >= 0")
+    executor.validate_lock_timeout(lock_timeout_seconds)
+    if not os.path.exists(ledger_path):
+        report = audit_rows([], [], 0, now, cooldown_s=cooldown_s,
+                            plan=plan)
+        report["ledger"] = ledger_path
+        report["ledger_exists"] = False
+        return report
+    with executor.ledger_lock(ledger_path, lock_timeout_seconds):
+        rows, corrupt, blank = _parse_ledger(ledger_path)
+    report = audit_rows(rows, corrupt, blank, now,
+                        cooldown_s=cooldown_s, plan=plan)
+    report["ledger"] = ledger_path
+    report["ledger_exists"] = True
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Guardian stage 25 recovery ledger audit: "
+                    "read-only orphan reconciliation and integrity "
+                    "check (never writes rows, never runs hooks)")
+    parser.add_argument("--ledger", required=True,
+                        help="recovery ledger JSONL to audit")
+    parser.add_argument("--plan",
+                        help="guardian-recovery-plan/1 JSON to "
+                             "cross-check against the ledger")
+    parser.add_argument("--cooldown-s", type=float,
+                        help="cooldown seconds used to report orphan "
+                             "cooldown_until / still_cooling")
+    parser.add_argument("--now", type=float,
+                        help="epoch seconds override (testing)")
+    parser.add_argument(
+        "--lock-timeout-seconds", type=float,
+        default=executor.DEFAULT_LOCK_TIMEOUT_S,
+        help="bounded wait for the <ledger>.lock snapshot lock "
+             "(default %g, range [0, %g])"
+             % (executor.DEFAULT_LOCK_TIMEOUT_S,
+                executor.MAX_LOCK_TIMEOUT_S))
+    args = parser.parse_args(argv)
+    try:
+        plan = None
+        if args.plan:
+            with open(args.plan, encoding="utf-8") as handle:
+                plan = json.load(handle)
+        report = audit_ledger(
+            args.ledger, now=args.now, cooldown_s=args.cooldown_s,
+            plan=plan, lock_timeout_seconds=args.lock_timeout_seconds)
+    except (OSError, ValueError) as error:
+        print(json.dumps({"schema": SCHEMA, "error": str(error)},
+                         sort_keys=True))
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["clean"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
