@@ -57,8 +57,10 @@ error including lock timeout.
 Stdlib only, no network, no LLM. New standalone entry like the
 planner and executor; no existing subcommand signature, CLI
 name, bin path, ``OPENSWARM_*`` variable or SKILL contract
-changes, and the supervision loop never invokes the executor or
-this audit automatically.
+changes. Since M67 (#442/#443) the supervision loop can run
+this audit in process each cycle via the opt-in
+``guardian_cycle --recovery-audit-ledger`` stage (findings are
+visibility only); it still never invokes the executor.
 """
 
 import argparse
