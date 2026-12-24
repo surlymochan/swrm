@@ -73,6 +73,24 @@ Hard guardrails:
   result-row append cannot acquire the lock after hooks ran, that
   also fails loud: the consumption marker is already durable, so
   the plan cannot replay, but the result rows are missing.
+- Crash durability (M65): ledger rows are never batched to the
+  end of the plan. Rejected rows are appended inside the decision
+  critical section (with the consumption marker when one is
+  written). Immediately before each hook starts, an
+  ``action_started`` write-ahead row (plan/action fingerprints,
+  subject, argv) is appended and fsynced under the ledger lock;
+  if that append fails, the hook and every later hook do not run
+  (fail closed). Immediately after each hook finishes, its result
+  row is appended under the lock; if that append fails, later
+  hooks do not run and the error is loud. An executor killed
+  mid-plan therefore leaves the marker, a started row for every
+  hook that may have run, and a result row for every hook that
+  finished -- and because ``action_started`` carries the action
+  fingerprint and ``executed_at``, a crashed action still counts
+  for per-fingerprint cooldown, so a fresh plan cannot re-run it
+  inside the cooldown window. A started row with no matching
+  result row means "outcome uncertain; do not assume it ran or
+  did not run".
 
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
@@ -298,6 +316,9 @@ def _ledger_state(ledger_path):
     if the ledger cannot be read back whole, "not consumed" cannot
     be proven, so execution fails closed (M63). Legacy rows without
     ``plan_fingerprint`` simply contribute no consumption marker.
+    Every row carrying a fingerprint and ``executed_at`` counts
+    toward cooldown, including M65 ``action_started`` rows: an
+    action whose executor crashed mid-hook is still cooling down.
     """
     latest = {}
     consumed = set()
@@ -526,27 +547,63 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         # any hook runs so a concurrent executor is refused at once.
         with ledger_lock(ledger_path, lock_timeout):
             results, queue = decide()
-            if queue:
+            if not dry_run:
                 # Write-ahead (M63): the plan is consumed from the
                 # moment the first hook starts, even if it fails or
                 # this process dies mid-plan. If the marker cannot
                 # be written, the OSError propagates and no hook
-                # runs (fail closed).
-                _append_ledger_rows(ledger_path, [{
-                    "schema": LEDGER_SCHEMA, "action": None,
-                    "fingerprint": None, "plan_fingerprint": pfp,
-                    "subject": None, "work_item": None,
-                    "executed_at": now, "duration_s": 0.0,
-                    "exit_code": None, "result": "plan_consumed",
-                    "reason": "plan consumption started; identical "
-                              "plan will not execute again (M63)"}])
+                # runs (fail closed). Rejected rows ride in the
+                # same append (M65): a crash must not lose the
+                # refusal record either. A plan with no queue is
+                # not consumed, but its rejections are still
+                # recorded immediately.
+                rows = []
+                if queue:
+                    rows.append({
+                        "schema": LEDGER_SCHEMA, "action": None,
+                        "fingerprint": None, "plan_fingerprint": pfp,
+                        "subject": None, "work_item": None,
+                        "executed_at": now, "duration_s": 0.0,
+                        "exit_code": None, "result": "plan_consumed",
+                        "reason": "plan consumption started; "
+                                  "identical plan will not execute "
+                                  "again (M63)"})
+                rows.extend(r for r in results
+                            if r.get("result") == "rejected")
+                if rows:
+                    _append_ledger_rows(ledger_path, rows)
     else:
         # Dry-run without a ledger: no snapshot to protect.
         results, queue = decide()
 
     for record, hook, argv in queue:
-        started = time.monotonic()
+        # Write-ahead per action (M65): durable evidence that this
+        # hook may have run, before it runs. Failure is fail
+        # closed: this hook and every later hook do not run.
         record["executed_at"] = time.time()
+        try:
+            with ledger_lock(ledger_path, lock_timeout):
+                _append_ledger_rows(ledger_path, [{
+                    "schema": LEDGER_SCHEMA,
+                    "action": record["action"],
+                    "fingerprint": record["fingerprint"],
+                    "plan_fingerprint": pfp,
+                    "subject": record["subject"],
+                    "work_item": record["work_item"],
+                    "executed_at": record["executed_at"],
+                    "duration_s": 0.0, "exit_code": None,
+                    "argv": argv, "result": "action_started",
+                    "reason": "hook starting; a started row with "
+                              "no result row means the outcome is "
+                              "uncertain (M65)"}])
+        except (LedgerLockTimeout, OSError) as error:
+            raise LedgerLockTimeout(
+                "%s; action_started write-ahead failed, so the "
+                "hook for %s %s and every later hook did not run "
+                "(plan consumption is already recorded)"
+                % (error, record["action"], record["subject"])) \
+                from error
+        started = time.monotonic()
         try:
             proc = subprocess.run(
                 argv, shell=False, timeout=hook["timeout_s"],
@@ -577,18 +634,22 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             record["reason"] = "hook could not start: %s; recorded, " \
                                "not retried" % error
         record["duration_s"] = round(time.monotonic() - started, 6)
-
-    if not dry_run and results:
-        # Critical section 2 (M64): result appends serialised so
-        # concurrent executors' rows never interleave.
+        # Incremental result append (M65): this hook's outcome is
+        # durable before the next hook starts, serialised under
+        # the ledger lock (M64) so concurrent executors' rows
+        # never interleave. Failure fails loud and stops the plan:
+        # running later hooks without a durable record of this one
+        # would break the audit chain.
         try:
             with ledger_lock(ledger_path, lock_timeout):
-                _append_ledger_rows(ledger_path, results)
-        except LedgerLockTimeout as error:
+                _append_ledger_rows(ledger_path, [record])
+        except (LedgerLockTimeout, OSError) as error:
             raise LedgerLockTimeout(
                 "%s; hooks already ran and plan consumption is "
-                "recorded, but the result rows were not appended"
-                % error) from error
+                "recorded, but the result rows were not appended "
+                "for %s %s; later hooks did not run"
+                % (error, record["action"], record["subject"])) \
+                from error
 
     counts = {"planned": len(actions),
               "executed": sum(1 for r in results
