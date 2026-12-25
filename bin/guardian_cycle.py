@@ -99,7 +99,11 @@ carries a compact summary under ``recovery_audit`` (counts plus
 paths, no orphan/anomaly lists) with the stage counts mirroring
 it. Findings alone never fail the cycle and never trigger any
 recovery action; resolving an orphan stays an operator decision
-outside this loop, and the executor is never invoked here.
+outside this loop, and the executor is never invoked here. The
+optional M69 escalation hook is a notification only: it receives
+the findings fingerprint/streaks/counts, never ledger paths or
+orphan lists, and its outcome cannot change admission, the
+audit, or the loop's exit status.
 
 State directory layout (``--state-dir``)::
 
@@ -110,6 +114,9 @@ State directory layout (``--state-dir``)::
     report.json            latest cycle report (guardian-cycle/1)
     cycle.lock             overlap lock {pid, started_at, token}
     drains.json            default manual-drain file (read-only here)
+    recovery-audit-escalation-hook.json
+                           M69 escalation-hook dedupe state (only
+                           when the hook is configured)
 
 Safety semantics:
 
@@ -136,7 +143,15 @@ Safety semantics:
   aggregates cycles-with-findings, last/max ledger gauges and,
   when present, streak/escalation/fingerprint aggregates under
   ``recovery_audit``; ledgers without those counts summarize
-  exactly as before. A stop
+  exactly as before. With ``--recovery-audit-escalation-hook-json``
+  (M69, requires the escalation threshold and ``--loop``) the
+  first cycle whose identical findings fingerprint crosses the
+  threshold fires the hook exactly once -- deduped durably in
+  ``recovery-audit-escalation-hook.json`` across supervisor
+  restarts, re-armed by a changed fingerprint re-crossing or by
+  a clean cycle -- with the context JSON on stdin; hook
+  fired/failed join the cycle counts and the summary totals,
+  and hook failure/timeout never fails the loop. A stop
   file (default ``<state-dir>/stop``, never auto-cleared) or
   SIGINT/SIGTERM stops gracefully: the current cycle finishes,
   the wait between cycles is interruptible, and no half-written
@@ -178,7 +193,9 @@ import importlib.util
 import json
 import math
 import os
+import re
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -190,6 +207,9 @@ SCHEMA_RUN = "guardian-cycle-run/1"
 SCHEMA_SUPERVISE = "guardian-supervise/1"
 SCHEMA_HISTORY = "guardian-history/1"
 SCHEMA_HISTORY_SUMMARY = "guardian-history-summary/1"
+SCHEMA_ESCALATION_CONTEXT = "guardian-recovery-audit-escalation/1"
+SCHEMA_ESCALATION_HOOK_STATE = \
+    "guardian-recovery-audit-escalation-hook-state/1"
 
 SNAPSHOT_NAME = "snapshot.json"
 INVENTORY_NAME = "inventory.json"
@@ -199,6 +219,7 @@ REPORT_NAME = "report.json"
 LOCK_NAME = "cycle.lock"
 DRAINS_NAME = "drains.json"
 HISTORY_NAME = "history.jsonl"
+ESCALATION_HOOK_STATE_NAME = "recovery-audit-escalation-hook.json"
 STOP_NAME = "stop"
 
 DEFAULT_INTERVAL_S = 60.0
@@ -487,9 +508,43 @@ def validate_recovery_config(policy_path=None, ledger_paths=None,
 # Recovery-audit stage config (M67, #443): opt-in, validated up front
 # ---------------------------------------------------------------------------
 
+ESCALATION_HOOK_PLACEHOLDERS = ("fingerprint", "findings_streak",
+                                "findings_unchanged_streak",
+                                "escalate_after_cycles")
+_ESCALATION_PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
+
+
+def validate_escalation_hook_argv(hook_argv):
+    """Validated escalation hook argv list or raise ValueError.
+
+    Same shape as the M55 diagnosis hook argv, with this stage's
+    own placeholders; an unknown placeholder is a configuration
+    error, never passed through literally.
+    """
+    if hook_argv is None:
+        return None
+    if not isinstance(hook_argv, list) or not hook_argv or any(
+            not isinstance(part, str) or not part
+            for part in hook_argv):
+        raise ValueError(
+            "recovery-audit escalation hook argv must be a "
+            "non-empty list of non-empty strings")
+    for part in hook_argv:
+        for name in _ESCALATION_PLACEHOLDER.findall(part):
+            if name not in ESCALATION_HOOK_PLACEHOLDERS:
+                raise ValueError(
+                    "recovery-audit escalation hook placeholder "
+                    "{%s} is not one of %s"
+                    % (name, list(ESCALATION_HOOK_PLACEHOLDERS)))
+    return list(hook_argv)
+
+
 def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
                                    lock_timeout_seconds=None,
-                                   escalate_after_cycles=None):
+                                   escalate_after_cycles=None,
+                                   escalation_hook_argv=None,
+                                   escalation_hook_timeout_seconds=None,
+                                   escalation_hook_runner=None):
     """Normalized recovery-audit config, or None when disabled.
 
     ``ledger_path`` (``--recovery-audit-ledger``) is the opt-in
@@ -510,6 +565,10 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
             lock_timeout_seconds,
         "--recovery-audit-escalate-after-cycles":
             escalate_after_cycles,
+        "--recovery-audit-escalation-hook-json":
+            escalation_hook_argv,
+        "--recovery-audit-escalation-hook-timeout-seconds":
+            escalation_hook_timeout_seconds,
     }
     if ledger_path is None:
         given = [name for name, value in passthrough.items()
@@ -535,6 +594,35 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
         raise ValueError(
             "--recovery-audit-escalate-after-cycles must be an "
             "integer >= 1")
+    hook_argv = validate_escalation_hook_argv(escalation_hook_argv)
+    if hook_argv is not None and escalate_after_cycles is None:
+        raise ValueError(
+            "--recovery-audit-escalation-hook-json requires "
+            "--recovery-audit-escalate-after-cycles: the hook "
+            "fires on escalation, and without a threshold it "
+            "could never fire")
+    if escalation_hook_timeout_seconds is not None \
+            and hook_argv is None:
+        raise ValueError(
+            "--recovery-audit-escalation-hook-timeout-seconds "
+            "requires --recovery-audit-escalation-hook-json")
+    if escalation_hook_runner is not None and hook_argv is None:
+        raise ValueError(
+            "escalation hook runner requires an escalation hook")
+    hook_timeout = None
+    if hook_argv is not None:
+        if escalation_hook_timeout_seconds is None:
+            hook_timeout = fingerprint_mod.DEFAULT_HOOK_TIMEOUT_S
+        elif not _finite(escalation_hook_timeout_seconds) \
+                or escalation_hook_timeout_seconds <= 0 \
+                or escalation_hook_timeout_seconds \
+                > fingerprint_mod.MAX_HOOK_TIMEOUT_S:
+            raise ValueError(
+                "--recovery-audit-escalation-hook-timeout-seconds "
+                "must be a number in (0, %g]"
+                % fingerprint_mod.MAX_HOOK_TIMEOUT_S)
+        else:
+            hook_timeout = float(escalation_hook_timeout_seconds)
     return {
         "ledger_path": ledger_path,
         "cooldown_s": (float(cooldown_s)
@@ -543,6 +631,9 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
             recovery_exec_mod.validate_lock_timeout(
                 lock_timeout_seconds),
         "escalate_after_cycles": escalate_after_cycles,
+        "escalation_hook_argv": hook_argv,
+        "escalation_hook_timeout_seconds": hook_timeout,
+        "escalation_hook_runner": escalation_hook_runner,
     }
 
 
@@ -574,6 +665,175 @@ def recovery_audit_findings_fingerprint(audit):
     canonical = json.dumps(sorted(items, key=lambda item: json.dumps(
         item, sort_keys=True)), sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------------
+# Recovery-audit escalation hook (M69, #453): one-shot, durable dedupe
+# ---------------------------------------------------------------------------
+
+def _read_escalation_hook_state(path):
+    """Persisted dedupe state dict, None when absent.
+
+    A corrupt/unreadable state raises (ValueError/OSError): the
+    caller records it visibly and does not fire, so a lost dedupe
+    record can never turn into a notification storm (the M55
+    registry rule), while the supervised loop itself never fails
+    on hook bookkeeping.
+    """
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as handle:
+        state = json.load(handle)
+    if not isinstance(state, dict) \
+            or state.get("schema") != SCHEMA_ESCALATION_HOOK_STATE:
+        raise ValueError("escalation hook state schema mismatch")
+    notified = state.get("notified_fingerprint")
+    if notified is not None and not (isinstance(notified, str)
+                                     and notified):
+        raise ValueError(
+            "escalation hook state notified_fingerprint malformed")
+    return state
+
+
+def _run_escalation_hook(config, context):
+    """Run the escalation hook once; return its outcome dict.
+
+    Never raises for hook failure/timeout/spawn error: those are
+    recorded states, not cycle failures (M67 visibility-only
+    findings). Only a digest of the truncated combined output is
+    kept, mirroring the M55 diagnosis hook.
+    """
+    values = {
+        "fingerprint": context["fingerprint"],
+        "findings_streak": str(context["findings_streak"]),
+        "findings_unchanged_streak":
+            str(context["findings_unchanged_streak"]),
+        "escalate_after_cycles":
+            str(context["escalate_after_cycles"]),
+    }
+    argv = [_ESCALATION_PLACEHOLDER.sub(
+        lambda match: values[match.group(1)], part)
+        for part in config["escalation_hook_argv"]]
+    outcome = {"status": "failed", "exit_code": None, "digest": None}
+    limit = fingerprint_mod.HOOK_OUTPUT_LIMIT_BYTES
+    try:
+        runner = config.get("escalation_hook_runner")
+        if runner is not None:
+            proc = runner(argv, context,
+                          config["escalation_hook_timeout_seconds"])
+            returncode = proc["returncode"]
+            output = proc.get("output") or b""
+            if isinstance(output, str):
+                output = output.encode("utf-8", "replace")
+        else:
+            proc = subprocess.run(
+                argv, shell=False,
+                timeout=config["escalation_hook_timeout_seconds"],
+                input=json.dumps(context, sort_keys=True).encode(
+                    "utf-8"),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            returncode = proc.returncode
+            output = (proc.stdout or b"") + (proc.stderr or b"")
+    except subprocess.TimeoutExpired as error:
+        output = (error.stdout or b"") + (error.stderr or b"")
+        if isinstance(output, str):
+            output = output.encode("utf-8", "replace")
+        outcome["status"] = "timeout"
+        outcome["digest"] = hashlib.sha256(
+            output[:limit]).hexdigest()
+        outcome["output_truncated"] = len(output) > limit
+        return outcome
+    except Exception as error:  # spawn failure etc.: recorded
+        outcome["error"] = ("%s: %s" % (type(error).__name__, error)
+                            )[:200]
+        return outcome
+    outcome["exit_code"] = returncode
+    outcome["status"] = "done" if returncode == 0 else "failed"
+    outcome["digest"] = hashlib.sha256(output[:limit]).hexdigest()
+    outcome["output_truncated"] = len(output) > limit
+    return outcome
+
+
+def maybe_fire_escalation_hook(state_dir, config, fingerprint,
+                               findings, escalated, findings_streak,
+                               findings_unchanged_streak, counts,
+                               cycle_index, now):
+    """Fire the M69 escalation hook if this cycle crosses over.
+
+    Returns ``(fired, failed)`` as 0/1 ints, or None when no hook
+    is configured (history shape then stays exactly pre-M69).
+    Exactly once per findings fingerprint per unresolved episode:
+    the dedupe state lives in ``<state-dir>/``
+    ``recovery-audit-escalation-hook.json`` (atomic write, under
+    the supervisor's cycle lock), so a restarted supervisor whose
+    streaks rebuild and re-escalate the same fingerprint does not
+    re-fire. The ``running`` state is persisted before the hook
+    runs (crash-safe at-most-once, the M55 pattern); a changed
+    fingerprint that re-crosses the threshold fires again, and a
+    clean cycle resets the dedupe so the same fingerprint can
+    fire on a later episode. Hook failure/timeout and dedupe
+    state I/O errors are visible via ``failed`` and never fail
+    the cycle; a corrupt state suppresses firing rather than
+    risking a storm.
+    """
+    if not config or not config.get("escalation_hook_argv"):
+        return None
+    path = os.path.join(state_dir, ESCALATION_HOOK_STATE_NAME)
+    try:
+        state = _read_escalation_hook_state(path)
+    except (OSError, ValueError):
+        return (0, 1)
+    notified = state.get("notified_fingerprint") if state else None
+    if not findings:
+        if notified is not None:
+            try:
+                atomic_write_json(path, {
+                    "schema": SCHEMA_ESCALATION_HOOK_STATE,
+                    "notified_fingerprint": None,
+                    "status": "reset",
+                    "updated_at": now,
+                })
+            except OSError:
+                return (0, 1)
+        return (0, 0)
+    if not escalated or not fingerprint:
+        return (0, 0)
+    if notified == fingerprint:
+        return (0, 0)
+    try:
+        atomic_write_json(path, {
+            "schema": SCHEMA_ESCALATION_HOOK_STATE,
+            "notified_fingerprint": fingerprint,
+            "status": "running",
+            "ran_at": now,
+        })
+    except OSError:
+        return (0, 1)
+    context = {
+        "schema": SCHEMA_ESCALATION_CONTEXT,
+        "fingerprint": fingerprint,
+        "findings_streak": findings_streak,
+        "findings_unchanged_streak": findings_unchanged_streak,
+        "escalate_after_cycles": config["escalate_after_cycles"],
+        "counts": counts,
+        "cycle_index": cycle_index,
+        "at": now,
+    }
+    outcome = _run_escalation_hook(config, context)
+    try:
+        atomic_write_json(path, {
+            "schema": SCHEMA_ESCALATION_HOOK_STATE,
+            "notified_fingerprint": fingerprint,
+            "status": outcome["status"],
+            "exit_code": outcome["exit_code"],
+            "digest": outcome["digest"],
+            "ran_at": now,
+        })
+    except OSError:
+        # The persisted "running" state already dedupes; a failed
+        # outcome write must not re-arm the hook.
+        pass
+    return (1, 0 if outcome["status"] == "done" else 1)
 
 
 def _load_recovery_json(path, what):
@@ -788,6 +1048,10 @@ RECOVERY_AUDIT_COUNT_KEYS = RECOVERY_AUDIT_GAUGE_KEYS + ("findings",)
 RECOVERY_AUDIT_STREAK_KEYS = ("findings_streak",
                               "findings_unchanged_streak",
                               "findings_escalated")
+# M69 escalation-hook outcome integers recorded per supervised
+# cycle only when the hook is configured.
+RECOVERY_AUDIT_HOOK_KEYS = ("escalation_hook_fired",
+                            "escalation_hook_failed")
 
 
 def recovery_audit_counts_of(report):
@@ -832,7 +1096,8 @@ def _summarize_recovery_audit(cycles):
             continue
         cleaned = {}
         for key in RECOVERY_AUDIT_COUNT_KEYS \
-                + RECOVERY_AUDIT_STREAK_KEYS:
+                + RECOVERY_AUDIT_STREAK_KEYS \
+                + RECOVERY_AUDIT_HOOK_KEYS:
             value = _clean_count(counts.get(key))
             if value is not None:
                 cleaned[key] = value
@@ -877,6 +1142,15 @@ def _summarize_recovery_audit(cycles):
                  if "findings_escalated" in row]
     if escalated:
         summary["cycles_escalated"] = sum(escalated)
+    # M69 aggregates, only when hook outcome fields are present
+    # so pre-M69 / hookless ledgers summarize byte-identically.
+    for key, total_key in (
+            ("escalation_hook_fired", "escalation_hook_fired_total"),
+            ("escalation_hook_failed",
+             "escalation_hook_failed_total")):
+        values = [row[key] for row in rows if key in row]
+        if values:
+            summary[total_key] = sum(values)
     valid_fingerprints = [fp for fp in fingerprints
                           if fp is not _MISSING]
     if valid_fingerprints:
@@ -1460,7 +1734,10 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               recovery_audit_ledger=None,
               recovery_audit_cooldown_s=None,
               recovery_audit_lock_timeout_seconds=None,
-              recovery_audit_escalate_after_cycles=None):
+              recovery_audit_escalate_after_cycles=None,
+              recovery_audit_escalation_hook_argv=None,
+              recovery_audit_escalation_hook_timeout_seconds=None,
+              recovery_audit_escalation_hook_runner=None):
     """Run one cycle under the lock; returns the cycle report dict.
 
     Stage failures are reported (``status: "failed"``), not raised;
@@ -1485,7 +1762,18 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
         ledger_path=recovery_audit_ledger,
         cooldown_s=recovery_audit_cooldown_s,
         lock_timeout_seconds=recovery_audit_lock_timeout_seconds,
-        escalate_after_cycles=recovery_audit_escalate_after_cycles)
+        escalate_after_cycles=recovery_audit_escalate_after_cycles,
+        escalation_hook_argv=recovery_audit_escalation_hook_argv,
+        escalation_hook_timeout_seconds=
+        recovery_audit_escalation_hook_timeout_seconds,
+        escalation_hook_runner=
+        recovery_audit_escalation_hook_runner)
+    if recovery_audit and recovery_audit["escalation_hook_argv"]:
+        raise ValueError(
+            "recovery-audit escalation hook requires the "
+            "supervised loop (run_supervised / --loop): "
+            "escalation is a cross-cycle signal a single cycle "
+            "cannot produce")
     subjects = _prepare(state_dir, subjects, host_id)
     if drains_path is None:
         drains_path = os.path.join(state_dir, DRAINS_NAME)
@@ -1506,7 +1794,7 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
         release_lock(lock_path, token)
 
 
-def _loop_context(state_dir, cycle_kwargs):
+def _loop_context(state_dir, cycle_kwargs, supervised=False):
     """Shared per-loop setup for run_cycles / run_supervised."""
     cycle_kwargs = dict(cycle_kwargs)
     host_id = cycle_kwargs.get("host_id", "local-host")
@@ -1538,7 +1826,20 @@ def _loop_context(state_dir, cycle_kwargs):
         lock_timeout_seconds=cycle_kwargs.pop(
             "recovery_audit_lock_timeout_seconds", None),
         escalate_after_cycles=cycle_kwargs.pop(
-            "recovery_audit_escalate_after_cycles", None))
+            "recovery_audit_escalate_after_cycles", None),
+        escalation_hook_argv=cycle_kwargs.pop(
+            "recovery_audit_escalation_hook_argv", None),
+        escalation_hook_timeout_seconds=cycle_kwargs.pop(
+            "recovery_audit_escalation_hook_timeout_seconds", None),
+        escalation_hook_runner=cycle_kwargs.pop(
+            "recovery_audit_escalation_hook_runner", None))
+    if recovery_audit and recovery_audit["escalation_hook_argv"] \
+            and not supervised:
+        raise ValueError(
+            "recovery-audit escalation hook requires the "
+            "supervised loop (run_supervised / --loop): "
+            "escalation is a cross-cycle signal a bounded "
+            "non-supervised loop cannot produce")
     return {
         "fingerprint": fingerprint,
         "recovery": recovery,
@@ -1638,7 +1939,7 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
     ledger line and the run appends a final ``supervisor_stop``
     record. Returns a summary dict with the cycle reports.
     """
-    ctx = _loop_context(state_dir, cycle_kwargs)
+    ctx = _loop_context(state_dir, cycle_kwargs, supervised=True)
     interval = clamp_interval(interval)
     count = effective_cycle_count(interval, max_cycles)
     base = clamp_backoff(
@@ -1792,6 +2093,24 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                         audit_counts.get("findings") == 1
                         and audit_unchanged_streak
                         >= escalate_after) else 0
+                # M69: one-shot escalation hook. Fired/failed join
+                # the counts only when the hook is configured, so
+                # hookless history lines stay exactly pre-M69.
+                hook_result = maybe_fire_escalation_hook(
+                    state_dir, ctx["recovery_audit"], fingerprint,
+                    audit_counts.get("findings") == 1,
+                    audit_counts.get("findings_escalated") == 1,
+                    audit_findings_streak,
+                    audit_unchanged_streak,
+                    {key: audit_counts[key]
+                     for key in RECOVERY_AUDIT_GAUGE_KEYS
+                     if key in audit_counts},
+                    index, cycle_now)
+                if hook_result is not None:
+                    audit_counts["escalation_hook_fired"] = \
+                        hook_result[0]
+                    audit_counts["escalation_hook_failed"] = \
+                        hook_result[1]
                 history_entry["recovery_audit_counts"] = audit_counts
                 history_entry[
                     "recovery_audit_findings_fingerprint"] = fingerprint
@@ -2057,6 +2376,29 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
              "fingerprint has persisted this many consecutive "
              "cycles; requires --recovery-audit-ledger; "
              "visibility only, never fails a cycle")
+    parser.add_argument(
+        "--recovery-audit-escalation-hook-json",
+        help="one-shot escalation hook as a JSON argv list, e.g. "
+             "'[\"/path/to/hook\", \"{fingerprint}\"]' (M69): "
+             "fires exactly once when the identical findings "
+             "fingerprint first crosses "
+             "--recovery-audit-escalate-after-cycles, deduped "
+             "durably across supervisor restarts, re-armed by a "
+             "changed fingerprint or a clean cycle; context JSON "
+             "on stdin, placeholders {fingerprint}/"
+             "{findings_streak}/{findings_unchanged_streak}/"
+             "{escalate_after_cycles}; hook failure/timeout is "
+             "recorded in history and never fails the loop; "
+             "requires --recovery-audit-ledger, "
+             "--recovery-audit-escalate-after-cycles and --loop")
+    parser.add_argument(
+        "--recovery-audit-escalation-hook-timeout-seconds",
+        type=float,
+        help="escalation hook timeout seconds (default %g, "
+             "range (0, %g]); requires "
+             "--recovery-audit-escalation-hook-json"
+             % (fingerprint_mod.DEFAULT_HOOK_TIMEOUT_S,
+                fingerprint_mod.MAX_HOOK_TIMEOUT_S))
     parser.add_argument("--now", type=float,
                         help="epoch seconds override for cycle 0 "
                              "(testing/replay)")
@@ -2119,13 +2461,30 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             prior_path=args.recovery_prior,
             work_items_path=args.recovery_work_items,
             plan_out_path=args.recovery_plan_out)
+        escalation_hook_argv = None
+        if args.recovery_audit_escalation_hook_json is not None:
+            escalation_hook_argv = validate_escalation_hook_argv(
+                json.loads(
+                    args.recovery_audit_escalation_hook_json))
+            if escalation_hook_argv is None:
+                raise ValueError(
+                    "--recovery-audit-escalation-hook-json must "
+                    "be a JSON argv list, not null")
         validate_recovery_audit_config(
             ledger_path=args.recovery_audit_ledger,
             cooldown_s=args.recovery_audit_cooldown_s,
             lock_timeout_seconds=
             args.recovery_audit_lock_timeout_seconds,
             escalate_after_cycles=
-            args.recovery_audit_escalate_after_cycles)
+            args.recovery_audit_escalate_after_cycles,
+            escalation_hook_argv=escalation_hook_argv,
+            escalation_hook_timeout_seconds=
+            args.recovery_audit_escalation_hook_timeout_seconds)
+        if escalation_hook_argv is not None and not args.loop:
+            raise ValueError(
+                "--recovery-audit-escalation-hook-json requires "
+                "--loop: escalation is a cross-cycle signal a "
+                "single cycle cannot produce")
     except ValueError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
         return 2
@@ -2179,7 +2538,10 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         recovery_audit_lock_timeout_seconds=
         args.recovery_audit_lock_timeout_seconds,
         recovery_audit_escalate_after_cycles=
-        args.recovery_audit_escalate_after_cycles)
+        args.recovery_audit_escalate_after_cycles,
+        recovery_audit_escalation_hook_argv=escalation_hook_argv,
+        recovery_audit_escalation_hook_timeout_seconds=
+        args.recovery_audit_escalation_hook_timeout_seconds)
     try:
         if args.loop:
             stop_flag = {"requested": False}
