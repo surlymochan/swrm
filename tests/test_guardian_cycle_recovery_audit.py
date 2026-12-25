@@ -1,5 +1,6 @@
-"""M67 slice 1 (#443) + M68 slice 1 (#448): guardian_cycle opt-in
-recovery-audit stage and findings persistence/streak/escalation.
+"""M67 slice 1 (#443) + M68 slice 1 (#448) + M69 slice 1 (#453):
+guardian_cycle opt-in recovery-audit stage, findings
+persistence/streak/escalation and the one-shot escalation hook.
 
 Fake sampler + fake clocks (same fixture style as
 test_guardian_cycle_recovery). The recovery ledger fixtures are
@@ -13,6 +14,8 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -580,6 +583,323 @@ class FindingsPersistenceTests(AuditCycleBase):
                          "--recovery-audit-escalate-after-cycles", "x"],
                         sample_fn=fake_sample())
         self.assertEqual(ctx.exception.code, 2)
+
+
+
+class EscalationHookTests(AuditCycleBase):
+    """M69 (#453): one-shot recovery-audit escalation hook."""
+
+    def run_supervised(self, cycles, sleep_fn=None, **kwargs):
+        kwargs.setdefault("recovery_audit_ledger", self.ledger)
+        kwargs.setdefault("recovery_audit_escalate_after_cycles", 2)
+        return gc.run_supervised(
+            self.state, interval=1, max_cycles=cycles, now=NOW,
+            sleep_fn=sleep_fn or (lambda s: None),
+            sample_fn=fake_sample(), policy=POLICY, host_id="host-a",
+            subjects=["resource:host-a"], **kwargs)
+
+    def cycle_counts(self):
+        return [e["recovery_audit_counts"]
+                for e in self.history_entries()
+                if e["kind"] == "cycle"]
+
+    def hook_state(self):
+        path = os.path.join(self.state,
+                            "recovery-audit-escalation-hook.json")
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def recording_runner(self, calls, returncode=0):
+        def runner(argv, context, timeout):
+            calls.append((argv, context, timeout))
+            return {"returncode": returncode, "output": b"ok"}
+        return runner
+
+    def test_fires_once_at_threshold_with_context(self):
+        self.write_ledger([marker(), row("action_started")])
+        calls = []
+        result = self.run_supervised(
+            4,
+            recovery_audit_escalation_hook_argv=[
+                "/bin/hook", "{fingerprint}", "{findings_streak}",
+                "{findings_unchanged_streak}",
+                "{escalate_after_cycles}"],
+            recovery_audit_escalation_hook_runner=
+            self.recording_runner(calls))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(calls), 1)
+        argv, context, timeout = calls[0]
+        fingerprint = self.history_entries()[0][
+            "recovery_audit_findings_fingerprint"]
+        self.assertEqual(argv, ["/bin/hook", fingerprint, "2", "2",
+                                "2"])
+        self.assertEqual(context["schema"],
+                         "guardian-recovery-audit-escalation/1")
+        self.assertEqual(context["fingerprint"], fingerprint)
+        self.assertEqual(context["findings_streak"], 2)
+        self.assertEqual(context["findings_unchanged_streak"], 2)
+        self.assertEqual(context["escalate_after_cycles"], 2)
+        self.assertEqual(context["counts"]["orphans"], 1)
+        self.assertEqual(context["cycle_index"], 1)
+        self.assertNotIn("ledger", json.dumps(context))
+        self.assertEqual(timeout, 60.0)
+        counts = self.cycle_counts()
+        self.assertEqual([c["escalation_hook_fired"] for c in counts],
+                         [0, 1, 0, 0])
+        self.assertEqual(
+            [c["escalation_hook_failed"] for c in counts],
+            [0, 0, 0, 0])
+        state = self.hook_state()
+        self.assertEqual(state["notified_fingerprint"], fingerprint)
+        self.assertEqual(state["status"], "done")
+        summary = gc.summarize_history(
+            self.history_entries())["recovery_audit"]
+        self.assertEqual(summary["escalation_hook_fired_total"], 1)
+        self.assertEqual(summary["escalation_hook_failed_total"], 0)
+
+    def test_restart_does_not_refire_same_fingerprint(self):
+        self.write_ledger([marker(), row("action_started")])
+        calls = []
+        kwargs = {
+            "recovery_audit_escalation_hook_argv": ["/bin/hook"],
+            "recovery_audit_escalation_hook_runner":
+                self.recording_runner(calls),
+        }
+        self.run_supervised(3, **kwargs)
+        self.assertEqual(len(calls), 1)
+        # A fresh supervisor process: streaks rebuild from zero and
+        # re-escalate the same fingerprint, but durable dedupe
+        # suppresses the second firing.
+        result = self.run_supervised(3, **kwargs)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(calls), 1)
+        counts = self.cycle_counts()
+        self.assertEqual(
+            [c["findings_escalated"] for c in counts],
+            [0, 1, 1, 0, 1, 1])
+        self.assertEqual(
+            sum(c["escalation_hook_fired"] for c in counts), 1)
+
+    def test_changed_fingerprint_refires_after_recrossing(self):
+        self.write_ledger([marker(), row("action_started")])
+        calls = []
+        sleeps = {"n": 0}
+
+        def mutate(_seconds):
+            sleeps["n"] += 1
+            if sleeps["n"] == 2:
+                with open(self.ledger, "a", encoding="utf-8") as fh:
+                    fh.write("{torn\n")
+
+        self.run_supervised(
+            5, sleep_fn=mutate,
+            recovery_audit_escalation_hook_argv=["/bin/hook"],
+            recovery_audit_escalation_hook_runner=
+            self.recording_runner(calls))
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0][1]["fingerprint"],
+                            calls[1][1]["fingerprint"])
+        self.assertEqual(
+            [c["escalation_hook_fired"] for c in self.cycle_counts()],
+            [0, 1, 0, 1, 0])
+
+    def test_resolution_resets_dedupe(self):
+        self.write_ledger([marker(), row("action_started")])
+        calls = []
+        sleeps = {"n": 0}
+
+        def mutate(_seconds):
+            sleeps["n"] += 1
+            if sleeps["n"] == 2:
+                self.write_ledger([marker(), row("action_started"),
+                                   row("executed", ts=NOW - 90)])
+            elif sleeps["n"] == 3:
+                self.write_ledger([marker(), row("action_started")])
+
+        self.run_supervised(
+            5, sleep_fn=mutate,
+            recovery_audit_escalation_hook_argv=["/bin/hook"],
+            recovery_audit_escalation_hook_runner=
+            self.recording_runner(calls))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1]["fingerprint"],
+                         calls[1][1]["fingerprint"])
+        self.assertEqual(
+            [c["escalation_hook_fired"] for c in self.cycle_counts()],
+            [0, 1, 0, 0, 1])
+
+    def test_hook_failure_and_timeout_visible_never_fail_loop(self):
+        self.write_ledger([marker(), row("action_started")])
+        calls = []
+        result = self.run_supervised(
+            3,
+            recovery_audit_escalation_hook_argv=["/bin/hook"],
+            recovery_audit_escalation_hook_runner=
+            self.recording_runner(calls, returncode=3))
+        self.assertEqual(result["status"], "ok")
+        counts = self.cycle_counts()
+        self.assertEqual([c["escalation_hook_fired"] for c in counts],
+                         [0, 1, 0])
+        self.assertEqual(
+            [c["escalation_hook_failed"] for c in counts], [0, 1, 0])
+        self.assertEqual(self.hook_state()["status"], "failed")
+        self.assertEqual(self.hook_state()["exit_code"], 3)
+
+        def timing_out(argv, context, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        other = os.path.join(self.tmp.name, "state2")
+        result = gc.run_supervised(
+            other, interval=1, max_cycles=3, now=NOW,
+            sleep_fn=lambda s: None, sample_fn=fake_sample(),
+            policy=POLICY, host_id="host-a",
+            subjects=["resource:host-a"],
+            recovery_audit_ledger=self.ledger,
+            recovery_audit_escalate_after_cycles=2,
+            recovery_audit_escalation_hook_argv=["/bin/hook"],
+            recovery_audit_escalation_hook_timeout_seconds=5,
+            recovery_audit_escalation_hook_runner=timing_out)
+        self.assertEqual(result["status"], "ok")
+        entries = gc.read_history(os.path.join(other,
+                                               "history.jsonl"))
+        counts = [e["recovery_audit_counts"] for e in entries
+                  if e["kind"] == "cycle"]
+        self.assertEqual(
+            [c["escalation_hook_failed"] for c in counts], [0, 1, 0])
+        with open(os.path.join(
+                other, "recovery-audit-escalation-hook.json"),
+                encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["status"], "timeout")
+
+    def test_corrupt_dedupe_state_suppresses_and_is_visible(self):
+        self.write_ledger([marker(), row("action_started")])
+        os.makedirs(self.state)
+        with open(os.path.join(
+                self.state, "recovery-audit-escalation-hook.json"),
+                "w", encoding="utf-8") as fh:
+            fh.write("{corrupt")
+        calls = []
+        result = self.run_supervised(
+            3,
+            recovery_audit_escalation_hook_argv=["/bin/hook"],
+            recovery_audit_escalation_hook_runner=
+            self.recording_runner(calls))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(calls, [])
+        counts = self.cycle_counts()
+        self.assertEqual([c["escalation_hook_fired"] for c in counts],
+                         [0, 0, 0])
+        self.assertEqual(
+            [c["escalation_hook_failed"] for c in counts], [1, 1, 1])
+
+    def test_no_hook_no_keys_no_state_file(self):
+        self.write_ledger([marker(), row("action_started")])
+        self.run_supervised(3)
+        for counts in self.cycle_counts():
+            self.assertNotIn("escalation_hook_fired", counts)
+            self.assertNotIn("escalation_hook_failed", counts)
+        self.assertFalse(os.path.exists(os.path.join(
+            self.state, "recovery-audit-escalation-hook.json")))
+        summary = gc.summarize_history(
+            self.history_entries())["recovery_audit"]
+        self.assertNotIn("escalation_hook_fired_total", summary)
+        self.assertNotIn("escalation_hook_failed_total", summary)
+
+    def test_real_subprocess_hook_gets_stdin_context(self):
+        self.write_ledger([marker(), row("action_started")])
+        out = os.path.join(self.tmp.name, "hook-context.json")
+        script = ("import sys; "
+                  "open(%r, 'w').write(sys.stdin.read())" % out)
+        result = self.run_supervised(
+            3,
+            recovery_audit_escalation_hook_argv=[
+                sys.executable, "-c", script])
+        self.assertEqual(result["status"], "ok")
+        with open(out, encoding="utf-8") as fh:
+            context = json.load(fh)
+        self.assertEqual(context["counts"]["orphans"], 1)
+        self.assertEqual(context["findings_unchanged_streak"], 2)
+
+    def test_pre_m69_and_malformed_hook_fields_in_summary(self):
+        entries = [
+            {"kind": "cycle", "status": "ok",
+             "recovery_audit_counts": {"orphans": 1, "findings": 1,
+                                       "findings_escalated": 1}},
+        ]
+        audit = gc.summarize_history(entries)["recovery_audit"]
+        self.assertNotIn("escalation_hook_fired_total", audit)
+        entries[0]["recovery_audit_counts"].update(
+            {"escalation_hook_fired": "x",
+             "escalation_hook_failed": True})
+        audit = gc.summarize_history(entries)["recovery_audit"]
+        self.assertNotIn("escalation_hook_fired_total", audit)
+        self.assertNotIn("escalation_hook_failed_total", audit)
+
+    def test_hook_validation(self):
+        self.write_ledger([marker(), row("action_started")])
+        for kwargs in (
+                # hook without ledger
+                {"recovery_audit_escalation_hook_argv": ["/bin/h"],
+                 "recovery_audit_escalate_after_cycles": 2},
+                # hook without threshold
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalation_hook_argv": ["/bin/h"]},
+                # timeout without hook
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": 2,
+                 "recovery_audit_escalation_hook_timeout_seconds": 5},
+                # bad placeholder / argv shapes
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": 2,
+                 "recovery_audit_escalation_hook_argv":
+                     ["/bin/h", "{subject}"]},
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": 2,
+                 "recovery_audit_escalation_hook_argv": []},
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": 2,
+                 "recovery_audit_escalation_hook_argv": ["/bin/h"],
+                 "recovery_audit_escalation_hook_timeout_seconds": 0},
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": 2,
+                 "recovery_audit_escalation_hook_argv": ["/bin/h"],
+                 "recovery_audit_escalation_hook_timeout_seconds":
+                     99999}):
+            with self.assertRaises(ValueError, msg=repr(kwargs)):
+                self.run_one(**kwargs)
+        # Hook in a single cycle / non-supervised loop: refused.
+        with self.assertRaises(ValueError):
+            self.run_one(
+                recovery_audit_ledger=self.ledger,
+                recovery_audit_escalate_after_cycles=2,
+                recovery_audit_escalation_hook_argv=["/bin/h"])
+        with self.assertRaises(ValueError):
+            gc.run_cycles(
+                self.state, interval=1, max_cycles=2, now=NOW,
+                sleep_fn=lambda s: None, sample_fn=fake_sample(),
+                policy=POLICY, host_id="host-a",
+                subjects=["resource:host-a"],
+                recovery_audit_ledger=self.ledger,
+                recovery_audit_escalate_after_cycles=2,
+                recovery_audit_escalation_hook_argv=["/bin/h"])
+        # CLI: hook without --loop, and malformed JSON, exit 2.
+        for extra in (
+                ["--recovery-audit-ledger", self.ledger,
+                 "--recovery-audit-escalate-after-cycles", "2",
+                 "--recovery-audit-escalation-hook-json",
+                 '["/bin/h"]'],
+                ["--loop", "--max-cycles", "2", "--interval", "1",
+                 "--recovery-audit-ledger", self.ledger,
+                 "--recovery-audit-escalate-after-cycles", "2",
+                 "--recovery-audit-escalation-hook-json", "{bad"],
+                ["--loop", "--max-cycles", "2", "--interval", "1",
+                 "--recovery-audit-ledger", self.ledger,
+                 "--recovery-audit-escalation-hook-json",
+                 '["/bin/h"]']):
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = gc.main(["--state-dir", self.state] + extra,
+                               sample_fn=fake_sample())
+            self.assertEqual(code, 2, extra)
 
 
 if __name__ == "__main__":
