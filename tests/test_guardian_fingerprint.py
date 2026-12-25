@@ -283,6 +283,187 @@ class TestCli(FingerprintCase):
         self.assertFalse(os.path.exists(self.registry_path))
 
 
+class TestDiagnosisHookBoundedRetry(FingerprintCase):
+    """M71 slice 1 (#463): opt-in bounded retry, M70 shape."""
+
+    def plan_runner(self, plan):
+        calls = []
+
+        def runner(argv, context, timeout):
+            calls.append((argv, context, timeout))
+            code = plan[min(len(calls) - 1, len(plan) - 1)]
+            if code == "timeout":
+                import subprocess as sp
+                raise sp.TimeoutExpired(argv, timeout, output=b"x")
+            if code == "spawn":
+                raise OSError("no such hook")
+            return {"returncode": code, "output": "out"}
+        return calls, runner
+
+    def scan_retry(self, runner, now, max_attempts=3, retry_after=1):
+        self.write_decisions([decision()])
+        return gf.scan_files(
+            self.decisions_path, self.registry_path, now=now,
+            hook_argv=["/bin/hook"], hook_runner=runner,
+            hook_max_attempts=max_attempts,
+            hook_retry_after_scans=retry_after)
+
+    def test_failed_then_success_retries_once_then_deduped(self):
+        calls, runner = self.plan_runner([7, 0])
+        summary = self.scan_retry(runner, 1000.0)
+        self.assertEqual(summary["counts"]["diagnosis_failed"], 1)
+        self.assertEqual(summary["counts"]["diagnosis_exhausted"], 0)
+        diag = self.only_entry()["diagnosis"]
+        self.assertEqual((diag["status"], diag["attempts"]),
+                         ("failed", 1))
+        summary = self.scan_retry(runner, 1060.0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(summary["counts"]["diagnosis_done"], 1)
+        diag = self.only_entry()["diagnosis"]
+        self.assertEqual((diag["status"], diag["attempts"],
+                          diag["retry_in_scans"]), ("done", 2, 0))
+        self.assertEqual(calls[0][1]["attempt"], 1)
+        self.assertEqual(calls[1][1]["attempt"], 2)
+        self.assertEqual(calls[1][1]["max_attempts"], 3)
+        self.scan_retry(runner, 1120.0)
+        self.assertEqual(len(calls), 2)  # success deduped
+
+    def test_cooldown_two_waits_one_scan(self):
+        calls, runner = self.plan_runner([7, 0])
+        self.scan_retry(runner, 1000.0, retry_after=2)
+        self.scan_retry(runner, 1060.0, retry_after=2)
+        self.assertEqual(len(calls), 1)  # cooldown scan: no fire
+        self.assertEqual(
+            self.only_entry()["diagnosis"]["retry_in_scans"], 1)
+        self.scan_retry(runner, 1120.0, retry_after=2)
+        self.assertEqual(len(calls), 2)
+
+    def test_exhausted_visible_and_never_refires(self):
+        calls, runner = self.plan_runner([7])
+        self.scan_retry(runner, 1000.0, max_attempts=2)
+        summary = self.scan_retry(runner, 1060.0, max_attempts=2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(summary["counts"]["diagnosis_exhausted"], 1)
+        self.assertEqual(summary["diagnosis"][0]["status"],
+                         "exhausted")
+        diag = self.only_entry()["diagnosis"]
+        self.assertEqual((diag["status"], diag["attempts"],
+                          diag["exit_code"]), ("exhausted", 2, 7))
+        summary = self.scan_retry(runner, 1120.0, max_attempts=2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(summary["diagnosis"], [])
+
+    def test_timeout_and_spawn_error_count_as_attempts(self):
+        calls, runner = self.plan_runner(["timeout", "spawn", 0])
+        self.scan_retry(runner, 1000.0)
+        self.assertEqual(self.only_entry()["diagnosis"]["status"],
+                         "timeout")
+        self.scan_retry(runner, 1060.0)
+        diag = self.only_entry()["diagnosis"]
+        self.assertEqual((diag["status"], diag["attempts"]),
+                         ("failed", 2))
+        self.scan_retry(runner, 1120.0)
+        self.assertEqual(self.only_entry()["diagnosis"]["status"],
+                         "done")
+        self.assertEqual(len(calls), 3)
+
+    def test_default_unchanged_no_retry_no_new_fields(self):
+        calls, runner = self.plan_runner([7, 0])
+        self.write_decisions([decision()])
+        summary = gf.scan_files(
+            self.decisions_path, self.registry_path, now=1000.0,
+            hook_argv=["/bin/hook"], hook_runner=runner)
+        self.assertNotIn("diagnosis_exhausted", summary["counts"])
+        self.assertNotIn("attempt", calls[0][1])
+        diag = self.only_entry()["diagnosis"]
+        self.assertNotIn("attempts", diag)
+        self.assertNotIn("retry_in_scans", diag)
+        self.write_decisions([decision()])
+        gf.scan_files(self.decisions_path, self.registry_path,
+                      now=1060.0, hook_argv=["/bin/hook"],
+                      hook_runner=runner)
+        self.assertEqual(len(calls), 1)
+
+    def test_leftover_running_consumes_attempt_never_exceeds(self):
+        # Crash mid-hook on the final attempt: running persisted
+        # with attempts == max; restart marks exhausted, no fire.
+        registry = gf.empty_registry()
+        gf.scan([decision()], registry, now=1000.0)
+        entry = next(iter(registry["entries"].values()))
+        entry["diagnosis"] = {"status": "running", "ran_at": 1000.0,
+                              "exit_code": None, "digest": None,
+                              "attempts": 2, "retry_in_scans": 1}
+        calls, runner = self.plan_runner([0])
+        summary = gf.scan([decision()], registry, now=1060.0,
+                          hook_argv=["/bin/hook"],
+                          hook_runner=runner, hook_max_attempts=2,
+                          hook_retry_after_scans=1)
+        self.assertEqual(len(calls), 0)
+        self.assertEqual(entry["diagnosis"]["status"], "exhausted")
+        self.assertEqual(summary["counts"]["diagnosis_exhausted"], 1)
+        # Crash with attempts left: interrupted attempt counted,
+        # retry fires as attempt 2 of 3, not a free extra.
+        entry["diagnosis"] = {"status": "running", "ran_at": 1000.0,
+                              "exit_code": None, "digest": None,
+                              "attempts": 1, "retry_in_scans": 1}
+        gf.scan([decision()], registry, now=1120.0,
+                hook_argv=["/bin/hook"], hook_runner=runner,
+                hook_max_attempts=3, hook_retry_after_scans=1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["attempt"], 2)
+        self.assertEqual(entry["diagnosis"]["attempts"], 2)
+
+    def test_legacy_failed_counts_as_one_attempt(self):
+        registry = gf.empty_registry()
+        gf.scan([decision()], registry, now=1000.0)
+        entry = next(iter(registry["entries"].values()))
+        entry["diagnosis"] = {"status": "failed", "ran_at": 1000.0,
+                              "exit_code": 7, "digest": "x"}
+        calls, runner = self.plan_runner([0])
+        gf.scan([decision()], registry, now=1060.0,
+                hook_argv=["/bin/hook"], hook_runner=runner,
+                hook_max_attempts=2, hook_retry_after_scans=1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["attempt"], 2)
+
+    def test_config_errors(self):
+        for kwargs in ({"hook_max_attempts": 3},
+                       {"hook_retry_after_scans": 1,
+                        "hook_argv": ["/bin/hook"]},
+                       {"hook_max_attempts": 0,
+                        "hook_argv": ["/bin/hook"]},
+                       {"hook_max_attempts": True,
+                        "hook_argv": ["/bin/hook"]},
+                       {"hook_max_attempts": 2,
+                        "hook_retry_after_scans": 0,
+                        "hook_argv": ["/bin/hook"]}):
+            with self.assertRaises(ValueError):
+                gf.scan([decision()], gf.empty_registry(),
+                        now=1000.0, **kwargs)
+
+    def test_cli_retry_flags_and_config_exit_2(self):
+        self.write_decisions([decision()])
+        rc = gf.main(["scan", "--decisions", self.decisions_path,
+                      "--registry", self.registry_path,
+                      "--now", "1000",
+                      "--diagnosis-hook-max-attempts", "3"])
+        self.assertEqual(rc, 2)  # retry without hook
+        rc = gf.main(["scan", "--decisions", self.decisions_path,
+                      "--registry", self.registry_path,
+                      "--now", "1000",
+                      "--diagnosis-hook-retry-after-scans", "2"])
+        self.assertEqual(rc, 2)  # cooldown without bound
+
+    def test_malformed_attempts_in_registry_fails_loud(self):
+        registry = gf.empty_registry()
+        gf.scan([decision()], registry, now=1000.0)
+        entry = next(iter(registry["entries"].values()))
+        entry["diagnosis"] = {"status": "failed", "attempts": "x"}
+        with open(self.registry_path, "w", encoding="utf-8") as fh:
+            json.dump(registry, fh)
+        with self.assertRaises(gf.RegistryError):
+            gf.load_registry(self.registry_path)
+
 if __name__ == "__main__":
     unittest.main()
 

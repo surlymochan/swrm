@@ -74,7 +74,12 @@ processes ``--recovery-prior`` carries that ledger. When enabled,
 the report carries the plan under ``recovery`` and the stage
 counts mirror its ``counts`` plus ``truncated``. Diagnosis hook argv,
 reopen cooldown, resolved retention, registry lock timeout and
-diagnosis timeout pass through via ``--fingerprint-*`` options;
+diagnosis timeout and the opt-in diagnosis-hook bounded retry
+(M71: ``--fingerprint-hook-max-attempts`` with
+``--fingerprint-hook-retry-after-cycles`` cooldown in cycles that
+see the entry, default 1; a failed diagnosis hook retries until
+it succeeds or attempts are exhausted, ``status: exhausted``)
+pass through via ``--fingerprint-*`` options;
 giving any of them without the registry, or an illegal value, is a
 configuration error (exit 2) detected before any cycle runs. A
 fingerprint-stage runtime failure (corrupt registry, lock timeout)
@@ -398,6 +403,8 @@ def validate_fingerprint_config(registry=None, hook_argv=None,
                                 resolved_retention_seconds=None,
                                 lock_timeout_seconds=None,
                                 diagnosis_timeout=None,
+                                hook_max_attempts=None,
+                                hook_retry_after_cycles=None,
                                 hook_runner=None):
     """Normalized fingerprint-stage config, or None when disabled.
 
@@ -420,6 +427,9 @@ def validate_fingerprint_config(registry=None, hook_argv=None,
             resolved_retention_seconds,
         "--fingerprint-lock-timeout-seconds": lock_timeout_seconds,
         "--fingerprint-diagnosis-timeout": diagnosis_timeout,
+        "--fingerprint-hook-max-attempts": hook_max_attempts,
+        "--fingerprint-hook-retry-after-cycles":
+            hook_retry_after_cycles,
     }
     if registry is None:
         given = [name for name, value in passthrough.items()
@@ -435,9 +445,28 @@ def validate_fingerprint_config(registry=None, hook_argv=None,
             "--fingerprint-registry must be a non-empty path")
     cooldown = fingerprint_mod.validate_reopen_cooldown(
         reopen_cooldown_seconds)
+    hook_argv = fingerprint_mod.validate_hook_argv(hook_argv)
+    # M71 bounded retry, validated with the fingerprint module's
+    # own rules (retry options require the hook; a cooldown
+    # without an attempt bound is not a bounded retry). The
+    # cycle surface counts cooldown in cycles; each cycle is one
+    # registry scan, so it maps 1:1 to retry-after-scans.
+    try:
+        hook_max_attempts, hook_retry_after_cycles = \
+            fingerprint_mod.validate_hook_retry(
+                hook_argv, hook_max_attempts,
+                hook_retry_after_cycles)
+    except ValueError as error:
+        raise ValueError(str(error).replace(
+            "diagnosis hook max attempts",
+            "--fingerprint-hook-max-attempts").replace(
+            "diagnosis hook retry-after-scans",
+            "--fingerprint-hook-retry-after-cycles").replace(
+            "requires a diagnosis hook",
+            "requires --fingerprint-hook-json"))
     return {
         "registry": registry,
-        "hook_argv": fingerprint_mod.validate_hook_argv(hook_argv),
+        "hook_argv": hook_argv,
         "reopen_cooldown_seconds": cooldown,
         "resolved_retention_seconds":
             fingerprint_mod.validate_resolved_retention(
@@ -446,6 +475,8 @@ def validate_fingerprint_config(registry=None, hook_argv=None,
             lock_timeout_seconds),
         "diagnosis_timeout": fingerprint_mod.clamp_hook_timeout(
             diagnosis_timeout),
+        "hook_max_attempts": hook_max_attempts,
+        "hook_retry_after_cycles": hook_retry_after_cycles,
         "hook_runner": hook_runner,
     }
 
@@ -1690,7 +1721,11 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                     resolved_retention_seconds=
                     fingerprint["resolved_retention_seconds"],
                     lock_timeout_seconds=
-                    fingerprint["lock_timeout_seconds"])
+                    fingerprint["lock_timeout_seconds"],
+                    hook_max_attempts=
+                    fingerprint["hook_max_attempts"],
+                    hook_retry_after_scans=
+                    fingerprint["hook_retry_after_cycles"])
                 return summary, summary["counts"]
             summary = run_stage(
                 "fingerprint", do_fingerprint,
@@ -1880,6 +1915,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               fingerprint_resolved_retention_seconds=None,
               fingerprint_lock_timeout_seconds=None,
               fingerprint_diagnosis_timeout=None,
+              fingerprint_hook_max_attempts=None,
+              fingerprint_hook_retry_after_cycles=None,
               fingerprint_hook_runner=None,
               recovery_policy=None, recovery_ledgers=None,
               recovery_prior=None, recovery_work_items=None,
@@ -1907,6 +1944,9 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
         fingerprint_resolved_retention_seconds,
         lock_timeout_seconds=fingerprint_lock_timeout_seconds,
         diagnosis_timeout=fingerprint_diagnosis_timeout,
+        hook_max_attempts=fingerprint_hook_max_attempts,
+        hook_retry_after_cycles=
+        fingerprint_hook_retry_after_cycles,
         hook_runner=fingerprint_hook_runner)
     recovery = validate_recovery_config(
         policy_path=recovery_policy, ledger_paths=recovery_ledgers,
@@ -1971,6 +2011,10 @@ def _loop_context(state_dir, cycle_kwargs, supervised=False):
             "fingerprint_lock_timeout_seconds", None),
         diagnosis_timeout=cycle_kwargs.pop(
             "fingerprint_diagnosis_timeout", None),
+        hook_max_attempts=cycle_kwargs.pop(
+            "fingerprint_hook_max_attempts", None),
+        hook_retry_after_cycles=cycle_kwargs.pop(
+            "fingerprint_hook_retry_after_cycles", None),
         hook_runner=cycle_kwargs.pop("fingerprint_hook_runner", None))
     recovery = validate_recovery_config(
         policy_path=cycle_kwargs.pop("recovery_policy", None),
@@ -2472,6 +2516,22 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                              "(default %g); requires "
                              "--fingerprint-registry"
                              % fingerprint_mod.DEFAULT_HOOK_TIMEOUT_S)
+    parser.add_argument("--fingerprint-hook-max-attempts", type=int,
+                        help="opt-in bounded retry for the "
+                             "fingerprint diagnosis hook (M71): a "
+                             "failed/timed-out attempt is retried "
+                             "on later cycles until it succeeds "
+                             "(then deduped) or attempts are "
+                             "exhausted (status exhausted); "
+                             "requires --fingerprint-registry and "
+                             "--fingerprint-hook-json. Unset: at "
+                             "most once per episode")
+    parser.add_argument("--fingerprint-hook-retry-after-cycles",
+                        type=int,
+                        help="diagnosis hook retry cooldown in "
+                             "cycles that see the entry (default "
+                             "1 = next such cycle); requires "
+                             "--fingerprint-hook-max-attempts")
     parser.add_argument("--recovery-policy",
                         help="opt-in recovery stage (M61): recovery "
                              "policy JSON path for the plan-only "
@@ -2640,7 +2700,10 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             resolved_retention_seconds=
             args.fingerprint_resolved_retention_seconds,
             lock_timeout_seconds=args.fingerprint_lock_timeout_seconds,
-            diagnosis_timeout=args.fingerprint_diagnosis_timeout)
+            diagnosis_timeout=args.fingerprint_diagnosis_timeout,
+            hook_max_attempts=args.fingerprint_hook_max_attempts,
+            hook_retry_after_cycles=
+            args.fingerprint_hook_retry_after_cycles)
         validate_recovery_config(
             policy_path=args.recovery_policy,
             ledger_paths=args.recovery_ledger,
@@ -2718,6 +2781,10 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         fingerprint_lock_timeout_seconds=
         args.fingerprint_lock_timeout_seconds,
         fingerprint_diagnosis_timeout=args.fingerprint_diagnosis_timeout,
+        fingerprint_hook_max_attempts=
+        args.fingerprint_hook_max_attempts,
+        fingerprint_hook_retry_after_cycles=
+        args.fingerprint_hook_retry_after_cycles,
         recovery_policy=args.recovery_policy,
         recovery_ledgers=args.recovery_ledger,
         recovery_prior=args.recovery_prior,
