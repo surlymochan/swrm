@@ -42,7 +42,11 @@ CLI invocations, in order:
    subprocess) over the recovery executor's ledger, so orphan
    ``action_started`` rows (uncertain outcome), corrupt lines
    and anomalies are visible every cycle instead of only when
-   an operator hand-runs the audit. Findings are visibility,
+   an operator hand-runs the audit. The summary also carries a
+   stable ``findings_fingerprint`` over finding identities only
+   (M68, #447/#448; null when clean, ages/cooldown excluded), so
+   an unchanged finding set is recognisable across cycles.
+   Findings are visibility,
    not failure: the cycle still completes, nothing is executed
    or resolved, and no ledger row is written (the audit's lock
    sidecar excepted, as in M66). An audit I/O error or lock
@@ -126,9 +130,13 @@ Safety semantics:
   written before M60 (or without the stage) summarize exactly as
   before, with no fingerprint block. Likewise a cycle whose
   recovery-audit stage ran carries ``recovery_audit_counts``
-  (M67) and the summary aggregates cycles-with-findings plus
-  last/max ledger gauges under ``recovery_audit``; ledgers
-  without those counts summarize exactly as before. A stop
+  (M67) plus, since M68, the findings fingerprint and
+  findings/unchanged streaks (and ``findings_escalated`` when
+  ``--recovery-audit-escalate-after-cycles`` is set); the summary
+  aggregates cycles-with-findings, last/max ledger gauges and,
+  when present, streak/escalation/fingerprint aggregates under
+  ``recovery_audit``; ledgers without those counts summarize
+  exactly as before. A stop
   file (default ``<state-dir>/stop``, never auto-cleared) or
   SIGINT/SIGTERM stops gracefully: the current cycle finishes,
   the wait between cycles is interruptible, and no half-written
@@ -165,6 +173,7 @@ contract changes. Reports carry no file paths.
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -479,7 +488,8 @@ def validate_recovery_config(policy_path=None, ledger_paths=None,
 # ---------------------------------------------------------------------------
 
 def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
-                                   lock_timeout_seconds=None):
+                                   lock_timeout_seconds=None,
+                                   escalate_after_cycles=None):
     """Normalized recovery-audit config, or None when disabled.
 
     ``ledger_path`` (``--recovery-audit-ledger``) is the opt-in
@@ -498,6 +508,8 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
         "--recovery-audit-cooldown-s": cooldown_s,
         "--recovery-audit-lock-timeout-seconds":
             lock_timeout_seconds,
+        "--recovery-audit-escalate-after-cycles":
+            escalate_after_cycles,
     }
     if ledger_path is None:
         given = [name for name, value in passthrough.items()
@@ -516,6 +528,13 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
         raise ValueError(
             "--recovery-audit-cooldown-s must be a finite number "
             ">= 0")
+    if escalate_after_cycles is not None and (
+            isinstance(escalate_after_cycles, bool)
+            or not isinstance(escalate_after_cycles, int)
+            or escalate_after_cycles < 1):
+        raise ValueError(
+            "--recovery-audit-escalate-after-cycles must be an "
+            "integer >= 1")
     return {
         "ledger_path": ledger_path,
         "cooldown_s": (float(cooldown_s)
@@ -523,7 +542,38 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
         "lock_timeout_seconds":
             recovery_exec_mod.validate_lock_timeout(
                 lock_timeout_seconds),
+        "escalate_after_cycles": escalate_after_cycles,
     }
+
+
+def recovery_audit_findings_fingerprint(audit):
+    """Stable identity of one audit's finding set, or None if clean.
+
+    M68 (#447/#448): hash over canonical finding identities only
+    (orphan/corrupt/anomaly kind + ledger line + fingerprints),
+    sorted; ages, timestamps and cooldown state are excluded, so
+    the same unresolved findings yield the identical fingerprint
+    cycle after cycle while any added/removed/changed finding
+    changes it. Bounded: a 16-hex-char digest, no lists or paths.
+    """
+    items = []
+    for orphan in audit.get("orphans") or []:
+        items.append(["orphan", orphan.get("line"),
+                      orphan.get("plan_fingerprint"),
+                      orphan.get("fingerprint")])
+    for corrupt in audit.get("corrupt") or []:
+        items.append(["corrupt", corrupt.get("line"),
+                      corrupt.get("kind")])
+    for anomaly in audit.get("anomalies") or []:
+        items.append(["anomaly", anomaly.get("line"),
+                      anomaly.get("kind"),
+                      anomaly.get("plan_fingerprint"),
+                      anomaly.get("fingerprint")])
+    if not items:
+        return None
+    canonical = json.dumps(sorted(items, key=lambda item: json.dumps(
+        item, sort_keys=True)), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _load_recovery_json(path, what):
@@ -728,10 +778,16 @@ def _summarize_recovery(cycles):
 # snapshots of ledger state each cycle, not per-cycle events, so
 # the summary reports last/max gauges and cycles-with-findings
 # rather than summing the same orphan once per cycle.
+_MISSING = object()
 RECOVERY_AUDIT_GAUGE_KEYS = ("rows", "corrupt_lines", "orphans",
                              "anomalies", "plans_consumed",
                              "paired_results", "legacy_results")
 RECOVERY_AUDIT_COUNT_KEYS = RECOVERY_AUDIT_GAUGE_KEYS + ("findings",)
+# M68 streak/escalation integers recorded alongside the gauges by
+# the supervised loop (not derivable from a single cycle report).
+RECOVERY_AUDIT_STREAK_KEYS = ("findings_streak",
+                              "findings_unchanged_streak",
+                              "findings_escalated")
 
 
 def recovery_audit_counts_of(report):
@@ -769,17 +825,26 @@ def _summarize_recovery_audit(cycles):
     readback.
     """
     rows = []
+    fingerprints = []
     for entry in cycles:
         counts = entry.get("recovery_audit_counts")
         if not isinstance(counts, dict):
             continue
         cleaned = {}
-        for key in RECOVERY_AUDIT_COUNT_KEYS:
+        for key in RECOVERY_AUDIT_COUNT_KEYS \
+                + RECOVERY_AUDIT_STREAK_KEYS:
             value = _clean_count(counts.get(key))
             if value is not None:
                 cleaned[key] = value
         if cleaned:
             rows.append(cleaned)
+            fingerprint = entry.get(
+                "recovery_audit_findings_fingerprint", _MISSING)
+            if fingerprint is None or (
+                    isinstance(fingerprint, str) and fingerprint):
+                fingerprints.append(fingerprint)
+            else:
+                fingerprints.append(_MISSING)
     if not rows:
         return None
     last = {key: rows[-1][key] for key in RECOVERY_AUDIT_GAUGE_KEYS
@@ -789,13 +854,36 @@ def _summarize_recovery_audit(cycles):
         values = [row[key] for row in rows if key in row]
         if values:
             maximum[key] = max(values)
-    return {
+    summary = {
         "cycles": len(rows),
         "cycles_with_findings": sum(row.get("findings", 0)
                                     for row in rows),
         "last": last,
         "max": maximum,
     }
+    # M68 aggregates, only when the new fields are present so
+    # pre-M68 ledgers summarize byte-identically; malformed fields
+    # were already dropped per-field above.
+    streaks = [row["findings_streak"] for row in rows
+               if "findings_streak" in row]
+    if streaks:
+        summary["findings_streak_current"] = streaks[-1]
+        summary["findings_streak_max"] = max(streaks)
+    unchanged = [row["findings_unchanged_streak"] for row in rows
+                 if "findings_unchanged_streak" in row]
+    if unchanged:
+        summary["findings_unchanged_streak_max"] = max(unchanged)
+    escalated = [row["findings_escalated"] for row in rows
+                 if "findings_escalated" in row]
+    if escalated:
+        summary["cycles_escalated"] = sum(escalated)
+    valid_fingerprints = [fp for fp in fingerprints
+                          if fp is not _MISSING]
+    if valid_fingerprints:
+        summary["distinct_findings_fingerprints"] = len(
+            {fp for fp in valid_fingerprints if fp is not None})
+        summary["last_findings_fingerprint"] = valid_fingerprints[-1]
+    return summary
 
 
 def summarize_history(entries):
@@ -1268,6 +1356,8 @@ def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
                     "ledger_exists": audit["ledger_exists"],
                     "clean": audit["clean"],
                     "findings": findings,
+                    "findings_fingerprint":
+                        recovery_audit_findings_fingerprint(audit),
                     "counts": counts,
                 }
                 ages = [orphan["age_s"] for orphan in audit["orphans"]
@@ -1369,7 +1459,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               recovery_plan_out=None,
               recovery_audit_ledger=None,
               recovery_audit_cooldown_s=None,
-              recovery_audit_lock_timeout_seconds=None):
+              recovery_audit_lock_timeout_seconds=None,
+              recovery_audit_escalate_after_cycles=None):
     """Run one cycle under the lock; returns the cycle report dict.
 
     Stage failures are reported (``status: "failed"``), not raised;
@@ -1393,7 +1484,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
     recovery_audit = validate_recovery_audit_config(
         ledger_path=recovery_audit_ledger,
         cooldown_s=recovery_audit_cooldown_s,
-        lock_timeout_seconds=recovery_audit_lock_timeout_seconds)
+        lock_timeout_seconds=recovery_audit_lock_timeout_seconds,
+        escalate_after_cycles=recovery_audit_escalate_after_cycles)
     subjects = _prepare(state_dir, subjects, host_id)
     if drains_path is None:
         drains_path = os.path.join(state_dir, DRAINS_NAME)
@@ -1444,7 +1536,9 @@ def _loop_context(state_dir, cycle_kwargs):
         cooldown_s=cycle_kwargs.pop("recovery_audit_cooldown_s",
                                     None),
         lock_timeout_seconds=cycle_kwargs.pop(
-            "recovery_audit_lock_timeout_seconds", None))
+            "recovery_audit_lock_timeout_seconds", None),
+        escalate_after_cycles=cycle_kwargs.pop(
+            "recovery_audit_escalate_after_cycles", None))
     return {
         "fingerprint": fingerprint,
         "recovery": recovery,
@@ -1584,6 +1678,11 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
     reports = []
     consecutive = 0
     worst_consecutive = 0
+    # M68 findings persistence across supervised cycles.
+    audit_findings_streak = 0
+    audit_unchanged_streak = 0
+    audit_last_fingerprint = None
+    audit_prev_findings = False
     stop_reason = "completed"
     virtual_now = base_now
     try:
@@ -1656,8 +1755,46 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
             # do not fail the cycle, so a findings cycle records
             # status ok with findings=1 here.
             audit_counts = recovery_audit_counts_of(report)
-            if audit_counts is not None:
+            if audit_counts is None:
+                # Stage absent/failed: the streak breaks, so the
+                # next findings cycle starts again at 1.
+                audit_findings_streak = 0
+                audit_unchanged_streak = 0
+                audit_last_fingerprint = None
+                audit_prev_findings = False
+            else:
+                fingerprint = (report.get("recovery_audit") or {}).get(
+                    "findings_fingerprint")
+                if not (isinstance(fingerprint, str)
+                        and fingerprint):
+                    fingerprint = None
+                if audit_counts.get("findings") == 1:
+                    audit_findings_streak += 1
+                    if audit_prev_findings and fingerprint is not None \
+                            and fingerprint == audit_last_fingerprint:
+                        audit_unchanged_streak += 1
+                    else:
+                        audit_unchanged_streak = 1
+                    audit_prev_findings = True
+                else:
+                    audit_findings_streak = 0
+                    audit_unchanged_streak = 0
+                    audit_prev_findings = False
+                audit_last_fingerprint = fingerprint
+                audit_counts["findings_streak"] = \
+                    audit_findings_streak
+                audit_counts["findings_unchanged_streak"] = \
+                    audit_unchanged_streak
+                escalate_after = (ctx["recovery_audit"] or {}).get(
+                    "escalate_after_cycles")
+                if escalate_after is not None:
+                    audit_counts["findings_escalated"] = 1 if (
+                        audit_counts.get("findings") == 1
+                        and audit_unchanged_streak
+                        >= escalate_after) else 0
                 history_entry["recovery_audit_counts"] = audit_counts
+                history_entry[
+                    "recovery_audit_findings_fingerprint"] = fingerprint
             append_history(history_path, history_entry)
             if limit_hit:
                 stop_reason = "max_consecutive_failures"
@@ -1913,6 +2050,13 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
              "--recovery-audit-ledger"
              % (recovery_exec_mod.DEFAULT_LOCK_TIMEOUT_S,
                 recovery_exec_mod.MAX_LOCK_TIMEOUT_S))
+    parser.add_argument(
+        "--recovery-audit-escalate-after-cycles", type=int,
+        help="escalation threshold (M68): in supervised history, "
+             "mark findings_escalated once the identical findings "
+             "fingerprint has persisted this many consecutive "
+             "cycles; requires --recovery-audit-ledger; "
+             "visibility only, never fails a cycle")
     parser.add_argument("--now", type=float,
                         help="epoch seconds override for cycle 0 "
                              "(testing/replay)")
@@ -1979,7 +2123,9 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             ledger_path=args.recovery_audit_ledger,
             cooldown_s=args.recovery_audit_cooldown_s,
             lock_timeout_seconds=
-            args.recovery_audit_lock_timeout_seconds)
+            args.recovery_audit_lock_timeout_seconds,
+            escalate_after_cycles=
+            args.recovery_audit_escalate_after_cycles)
     except ValueError as error:
         print("guardian_cycle: %s" % error, file=sys.stderr)
         return 2
@@ -2031,7 +2177,9 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         recovery_audit_ledger=args.recovery_audit_ledger,
         recovery_audit_cooldown_s=args.recovery_audit_cooldown_s,
         recovery_audit_lock_timeout_seconds=
-        args.recovery_audit_lock_timeout_seconds)
+        args.recovery_audit_lock_timeout_seconds,
+        recovery_audit_escalate_after_cycles=
+        args.recovery_audit_escalate_after_cycles)
     try:
         if args.loop:
             stop_flag = {"requested": False}
