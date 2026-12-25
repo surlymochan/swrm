@@ -151,7 +151,18 @@ Safety semantics:
   restarts, re-armed by a changed fingerprint re-crossing or by
   a clean cycle -- with the context JSON on stdin; hook
   fired/failed join the cycle counts and the summary totals,
-  and hook failure/timeout never fails the loop. A stop
+  and hook failure/timeout never fails the loop. Opt-in bounded
+  retry (M70): ``--recovery-audit-escalation-hook-max-attempts``
+  (with ``--recovery-audit-escalation-hook-retry-after-cycles``
+  cooldown in escalated cycles, default 1) retries a
+  failed/timed-out/spawn-error hook for the same fingerprint
+  until it succeeds (then deduped) or attempts are exhausted
+  (``status: exhausted``, no further firing); the attempt count
+  is persisted in the ``running`` state before each firing, so
+  a crash/restart never exceeds the bound, and
+  ``escalation_hook_attempts`` joins the cycle counts. Without
+  the retry options the M69 one-shot behaviour and state /
+  history shapes are exactly as before. A stop
   file (default ``<state-dir>/stop``, never auto-cleared) or
   SIGINT/SIGTERM stops gracefully: the current cycle finishes,
   the wait between cycles is interruptible, and no half-written
@@ -544,6 +555,8 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
                                    escalate_after_cycles=None,
                                    escalation_hook_argv=None,
                                    escalation_hook_timeout_seconds=None,
+                                   escalation_hook_max_attempts=None,
+                                   escalation_hook_retry_after_cycles=None,
                                    escalation_hook_runner=None):
     """Normalized recovery-audit config, or None when disabled.
 
@@ -569,6 +582,10 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
             escalation_hook_argv,
         "--recovery-audit-escalation-hook-timeout-seconds":
             escalation_hook_timeout_seconds,
+        "--recovery-audit-escalation-hook-max-attempts":
+            escalation_hook_max_attempts,
+        "--recovery-audit-escalation-hook-retry-after-cycles":
+            escalation_hook_retry_after_cycles,
     }
     if ledger_path is None:
         given = [name for name, value in passthrough.items()
@@ -606,6 +623,27 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
         raise ValueError(
             "--recovery-audit-escalation-hook-timeout-seconds "
             "requires --recovery-audit-escalation-hook-json")
+    for name, value in (
+            ("--recovery-audit-escalation-hook-max-attempts",
+             escalation_hook_max_attempts),
+            ("--recovery-audit-escalation-hook-retry-after-cycles",
+             escalation_hook_retry_after_cycles)):
+        if value is not None and hook_argv is None:
+            raise ValueError(
+                "%s requires "
+                "--recovery-audit-escalation-hook-json" % name)
+        if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, int) or value < 1):
+            raise ValueError(
+                "%s must be an integer >= 1" % name)
+    if escalation_hook_retry_after_cycles is not None \
+            and escalation_hook_max_attempts is None:
+        raise ValueError(
+            "--recovery-audit-escalation-hook-retry-after-cycles "
+            "requires --recovery-audit-escalation-hook-"
+            "max-attempts: a cooldown without an attempt bound "
+            "is not a bounded retry")
     if escalation_hook_runner is not None and hook_argv is None:
         raise ValueError(
             "escalation hook runner requires an escalation hook")
@@ -633,6 +671,13 @@ def validate_recovery_audit_config(ledger_path=None, cooldown_s=None,
         "escalate_after_cycles": escalate_after_cycles,
         "escalation_hook_argv": hook_argv,
         "escalation_hook_timeout_seconds": hook_timeout,
+        "escalation_hook_max_attempts":
+            escalation_hook_max_attempts,
+        "escalation_hook_retry_after_cycles": (
+            escalation_hook_retry_after_cycles
+            if escalation_hook_retry_after_cycles is not None
+            else (1 if escalation_hook_max_attempts is not None
+                  else None)),
         "escalation_hook_runner": escalation_hook_runner,
     }
 
@@ -668,7 +713,8 @@ def recovery_audit_findings_fingerprint(audit):
 
 
 # ---------------------------------------------------------------------------
-# Recovery-audit escalation hook (M69, #453): one-shot, durable dedupe
+# Recovery-audit escalation hook (M69, #453; M70, #458 bounded
+# retry): durable dedupe, opt-in retry of failed attempts
 # ---------------------------------------------------------------------------
 
 def _read_escalation_hook_state(path):
@@ -692,6 +738,13 @@ def _read_escalation_hook_state(path):
                                      and notified):
         raise ValueError(
             "escalation hook state notified_fingerprint malformed")
+    for key in ("attempts", "retry_in_cycles"):
+        value = state.get(key)
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int)
+                                  or value < 0):
+            raise ValueError(
+                "escalation hook state %s malformed" % key)
     return state
 
 
@@ -758,57 +811,135 @@ def maybe_fire_escalation_hook(state_dir, config, fingerprint,
                                findings, escalated, findings_streak,
                                findings_unchanged_streak, counts,
                                cycle_index, now):
-    """Fire the M69 escalation hook if this cycle crosses over.
+    """Fire the escalation hook if this cycle crosses over.
 
-    Returns ``(fired, failed)`` as 0/1 ints, or None when no hook
-    is configured (history shape then stays exactly pre-M69).
-    Exactly once per findings fingerprint per unresolved episode:
-    the dedupe state lives in ``<state-dir>/``
-    ``recovery-audit-escalation-hook.json`` (atomic write, under
-    the supervisor's cycle lock), so a restarted supervisor whose
-    streaks rebuild and re-escalate the same fingerprint does not
-    re-fire. The ``running`` state is persisted before the hook
-    runs (crash-safe at-most-once, the M55 pattern); a changed
-    fingerprint that re-crosses the threshold fires again, and a
-    clean cycle resets the dedupe so the same fingerprint can
-    fire on a later episode. Hook failure/timeout and dedupe
-    state I/O errors are visible via ``failed`` and never fail
-    the cycle; a corrupt state suppresses firing rather than
+    Returns ``(fired, failed, attempts)`` (0/1, 0/1, and the
+    current episode's cumulative attempt count), or None when no
+    hook is configured (history shape then stays exactly
+    pre-M69). ``attempts`` is None unless bounded retry is
+    configured (M70), so the default history shape stays exactly
+    M69; it is also None when the dedupe state is corrupt and
+    the count is unknowable.
+
+    M69 default (no retry options): exactly once per findings
+    fingerprint per unresolved episode, deduped durably in
+    ``<state-dir>/recovery-audit-escalation-hook.json`` (atomic
+    write, under the supervisor's cycle lock), so a restarted
+    supervisor whose streaks rebuild and re-escalate the same
+    fingerprint does not re-fire -- including after a hook
+    failure/timeout, which is recorded and swallowed.
+
+    M70 opt-in bounded retry (``escalation_hook_max_attempts``
+    set): a failed/timed-out/spawn-error attempt is retried for
+    the same fingerprint on a later escalated cycle, after
+    ``escalation_hook_retry_after_cycles`` escalated cycles of
+    cooldown (the countdown is persisted, so restarts honour
+    it), until an attempt succeeds -- then deduped exactly as
+    M69 -- or the attempt bound is exhausted, recorded as
+    ``status: exhausted`` with no further firing. The
+    ``running`` state, carrying the incremented attempt count,
+    is persisted before the hook runs, so a crash mid-hook
+    counts that attempt and a restart can never exceed the
+    bound; a leftover ``running`` state is treated as a failed
+    attempt awaiting its cooldown (or exhausted at the bound).
+    A pre-M70 state file counts as one attempt already made.
+    Either way a changed fingerprint that re-crosses the
+    threshold fires again with a fresh count, a clean cycle
+    resets the dedupe, hook failure/timeout and dedupe-state
+    I/O errors are visible via ``failed`` and never fail the
+    cycle, and a corrupt state suppresses firing rather than
     risking a storm.
     """
     if not config or not config.get("escalation_hook_argv"):
         return None
+    max_attempts = config.get("escalation_hook_max_attempts")
+    retry = max_attempts is not None
+    cooldown = config.get("escalation_hook_retry_after_cycles") or 1
     path = os.path.join(state_dir, ESCALATION_HOOK_STATE_NAME)
     try:
         state = _read_escalation_hook_state(path)
     except (OSError, ValueError):
-        return (0, 1)
+        return (0, 1, None)
     notified = state.get("notified_fingerprint") if state else None
+    # Attempts already made for the notified fingerprint. A
+    # pre-M70 state has no count: its single firing is attempt 1.
+    prior_attempts = 0
+    if state and notified is not None:
+        prior_attempts = state.get("attempts")
+        if prior_attempts is None:
+            prior_attempts = 1
+    gauge = prior_attempts if retry else None
     if not findings:
         if notified is not None:
+            reset = {
+                "schema": SCHEMA_ESCALATION_HOOK_STATE,
+                "notified_fingerprint": None,
+                "status": "reset",
+                "updated_at": now,
+            }
+            if retry:
+                reset["attempts"] = 0
+                reset["retry_in_cycles"] = 0
             try:
-                atomic_write_json(path, {
-                    "schema": SCHEMA_ESCALATION_HOOK_STATE,
-                    "notified_fingerprint": None,
-                    "status": "reset",
-                    "updated_at": now,
-                })
+                atomic_write_json(path, reset)
             except OSError:
-                return (0, 1)
-        return (0, 0)
+                return (0, 1, gauge)
+        return (0, 0, 0 if retry else None)
     if not escalated or not fingerprint:
-        return (0, 0)
+        return (0, 0, gauge if notified == fingerprint
+                else (0 if retry else None))
     if notified == fingerprint:
-        return (0, 0)
+        status = state.get("status") if state else None
+        if not retry or status == "done" \
+                or status == "exhausted" \
+                or prior_attempts >= max_attempts:
+            if retry and status not in ("done", "exhausted") \
+                    and prior_attempts >= max_attempts:
+                # Crash on the final attempt left "running" (or a
+                # legacy failure at a bound of 1): make the
+                # exhaustion visible, never fire again.
+                try:
+                    atomic_write_json(path, {
+                        "schema": SCHEMA_ESCALATION_HOOK_STATE,
+                        "notified_fingerprint": fingerprint,
+                        "status": "exhausted",
+                        "attempts": prior_attempts,
+                        "retry_in_cycles": 0,
+                        "updated_at": now,
+                    })
+                except OSError:
+                    return (0, 1, gauge)
+            return (0, 0, gauge)
+        # Failed/timed-out/leftover-running attempt below the
+        # bound: count down the persisted cooldown, one per
+        # escalated cycle; fire when it reaches zero. A legacy
+        # state has no countdown and is eligible immediately.
+        retry_in = state.get("retry_in_cycles")
+        if retry_in is not None and retry_in > 1:
+            try:
+                atomic_write_json(path, dict(
+                    state, retry_in_cycles=retry_in - 1,
+                    updated_at=now))
+            except OSError:
+                return (0, 1, gauge)
+            return (0, 0, gauge)
+        attempt = prior_attempts + 1
+    else:
+        attempt = 1
+    running = {
+        "schema": SCHEMA_ESCALATION_HOOK_STATE,
+        "notified_fingerprint": fingerprint,
+        "status": "running",
+        "ran_at": now,
+    }
+    if retry:
+        running["attempts"] = attempt
+        running["retry_in_cycles"] = cooldown
     try:
-        atomic_write_json(path, {
-            "schema": SCHEMA_ESCALATION_HOOK_STATE,
-            "notified_fingerprint": fingerprint,
-            "status": "running",
-            "ran_at": now,
-        })
+        atomic_write_json(path, running)
     except OSError:
-        return (0, 1)
+        return (0, 1, gauge if notified == fingerprint
+                else (0 if retry else None))
     context = {
         "schema": SCHEMA_ESCALATION_CONTEXT,
         "fingerprint": fingerprint,
@@ -819,22 +950,34 @@ def maybe_fire_escalation_hook(state_dir, config, fingerprint,
         "cycle_index": cycle_index,
         "at": now,
     }
+    if retry:
+        context["attempt"] = attempt
+        context["max_attempts"] = max_attempts
     outcome = _run_escalation_hook(config, context)
+    done = outcome["status"] == "done"
+    record = {
+        "schema": SCHEMA_ESCALATION_HOOK_STATE,
+        "notified_fingerprint": fingerprint,
+        "status": outcome["status"],
+        "exit_code": outcome["exit_code"],
+        "digest": outcome["digest"],
+        "ran_at": now,
+    }
+    if retry:
+        record["attempts"] = attempt
+        record["retry_in_cycles"] = 0 if done else cooldown
+        if not done and attempt >= max_attempts:
+            record["status"] = "exhausted"
+            record["last_outcome"] = outcome["status"]
+            record["retry_in_cycles"] = 0
     try:
-        atomic_write_json(path, {
-            "schema": SCHEMA_ESCALATION_HOOK_STATE,
-            "notified_fingerprint": fingerprint,
-            "status": outcome["status"],
-            "exit_code": outcome["exit_code"],
-            "digest": outcome["digest"],
-            "ran_at": now,
-        })
+        atomic_write_json(path, record)
     except OSError:
-        # The persisted "running" state already dedupes; a failed
-        # outcome write must not re-arm the hook.
+        # The persisted "running" state already dedupes (and, with
+        # retry, already counted this attempt); a failed outcome
+        # write must not re-arm beyond the bound.
         pass
-    return (1, 0 if outcome["status"] == "done" else 1)
-
+    return (1, 0 if done else 1, attempt if retry else None)
 
 def _load_recovery_json(path, what):
     with open(path, encoding="utf-8") as handle:
@@ -1049,9 +1192,12 @@ RECOVERY_AUDIT_STREAK_KEYS = ("findings_streak",
                               "findings_unchanged_streak",
                               "findings_escalated")
 # M69 escalation-hook outcome integers recorded per supervised
-# cycle only when the hook is configured.
+# cycle only when the hook is configured; M70 adds the current
+# episode's cumulative attempt count, only when bounded retry
+# is configured.
 RECOVERY_AUDIT_HOOK_KEYS = ("escalation_hook_fired",
-                            "escalation_hook_failed")
+                            "escalation_hook_failed",
+                            "escalation_hook_attempts")
 
 
 def recovery_audit_counts_of(report):
@@ -1151,6 +1297,13 @@ def _summarize_recovery_audit(cycles):
         values = [row[key] for row in rows if key in row]
         if values:
             summary[total_key] = sum(values)
+    # M70: attempts is a per-episode cumulative gauge, so the
+    # summary reports its max (never a sum); absent on pre-M70 /
+    # retryless ledgers, which summarize byte-identically.
+    attempts = [row["escalation_hook_attempts"] for row in rows
+                if "escalation_hook_attempts" in row]
+    if attempts:
+        summary["escalation_hook_attempts_max"] = max(attempts)
     valid_fingerprints = [fp for fp in fingerprints
                           if fp is not _MISSING]
     if valid_fingerprints:
@@ -1737,6 +1890,8 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
               recovery_audit_escalate_after_cycles=None,
               recovery_audit_escalation_hook_argv=None,
               recovery_audit_escalation_hook_timeout_seconds=None,
+              recovery_audit_escalation_hook_max_attempts=None,
+              recovery_audit_escalation_hook_retry_after_cycles=None,
               recovery_audit_escalation_hook_runner=None):
     """Run one cycle under the lock; returns the cycle report dict.
 
@@ -1766,6 +1921,10 @@ def run_cycle(state_dir, subjects=None, policy=None, drains_path=None,
         escalation_hook_argv=recovery_audit_escalation_hook_argv,
         escalation_hook_timeout_seconds=
         recovery_audit_escalation_hook_timeout_seconds,
+        escalation_hook_max_attempts=
+        recovery_audit_escalation_hook_max_attempts,
+        escalation_hook_retry_after_cycles=
+        recovery_audit_escalation_hook_retry_after_cycles,
         escalation_hook_runner=
         recovery_audit_escalation_hook_runner)
     if recovery_audit and recovery_audit["escalation_hook_argv"]:
@@ -1831,6 +1990,11 @@ def _loop_context(state_dir, cycle_kwargs, supervised=False):
             "recovery_audit_escalation_hook_argv", None),
         escalation_hook_timeout_seconds=cycle_kwargs.pop(
             "recovery_audit_escalation_hook_timeout_seconds", None),
+        escalation_hook_max_attempts=cycle_kwargs.pop(
+            "recovery_audit_escalation_hook_max_attempts", None),
+        escalation_hook_retry_after_cycles=cycle_kwargs.pop(
+            "recovery_audit_escalation_hook_retry_after_cycles",
+            None),
         escalation_hook_runner=cycle_kwargs.pop(
             "recovery_audit_escalation_hook_runner", None))
     if recovery_audit and recovery_audit["escalation_hook_argv"] \
@@ -2095,7 +2259,8 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                         >= escalate_after) else 0
                 # M69: one-shot escalation hook. Fired/failed join
                 # the counts only when the hook is configured, so
-                # hookless history lines stay exactly pre-M69.
+                # hookless history lines stay exactly pre-M69;
+                # M70 attempts joins only with bounded retry.
                 hook_result = maybe_fire_escalation_hook(
                     state_dir, ctx["recovery_audit"], fingerprint,
                     audit_counts.get("findings") == 1,
@@ -2111,6 +2276,10 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                         hook_result[0]
                     audit_counts["escalation_hook_failed"] = \
                         hook_result[1]
+                    if hook_result[2] is not None:
+                        audit_counts[
+                            "escalation_hook_attempts"] = \
+                            hook_result[2]
                 history_entry["recovery_audit_counts"] = audit_counts
                 history_entry[
                     "recovery_audit_findings_fingerprint"] = fingerprint
@@ -2399,6 +2568,23 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
              "--recovery-audit-escalation-hook-json"
              % (fingerprint_mod.DEFAULT_HOOK_TIMEOUT_S,
                 fingerprint_mod.MAX_HOOK_TIMEOUT_S))
+    parser.add_argument(
+        "--recovery-audit-escalation-hook-max-attempts", type=int,
+        help="bounded retry for the escalation hook (M70): "
+             "maximum attempts per findings fingerprint episode "
+             "(integer >= 1); a failed/timed-out/spawn-error "
+             "attempt is retried on a later escalated cycle "
+             "until it succeeds or attempts are exhausted "
+             "(recorded as status exhausted); requires "
+             "--recovery-audit-escalation-hook-json; unset: "
+             "M69 one-shot behaviour, failure is not retried")
+    parser.add_argument(
+        "--recovery-audit-escalation-hook-retry-after-cycles",
+        type=int,
+        help="escalation hook retry cooldown in escalated cycles "
+             "(M70, integer >= 1, default 1 = next escalated "
+             "cycle); requires "
+             "--recovery-audit-escalation-hook-max-attempts")
     parser.add_argument("--now", type=float,
                         help="epoch seconds override for cycle 0 "
                              "(testing/replay)")
@@ -2479,7 +2665,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
             args.recovery_audit_escalate_after_cycles,
             escalation_hook_argv=escalation_hook_argv,
             escalation_hook_timeout_seconds=
-            args.recovery_audit_escalation_hook_timeout_seconds)
+            args.recovery_audit_escalation_hook_timeout_seconds,
+            escalation_hook_max_attempts=
+            args.recovery_audit_escalation_hook_max_attempts,
+            escalation_hook_retry_after_cycles=
+            args.recovery_audit_escalation_hook_retry_after_cycles)
         if escalation_hook_argv is not None and not args.loop:
             raise ValueError(
                 "--recovery-audit-escalation-hook-json requires "
@@ -2541,7 +2731,11 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         args.recovery_audit_escalate_after_cycles,
         recovery_audit_escalation_hook_argv=escalation_hook_argv,
         recovery_audit_escalation_hook_timeout_seconds=
-        args.recovery_audit_escalation_hook_timeout_seconds)
+        args.recovery_audit_escalation_hook_timeout_seconds,
+        recovery_audit_escalation_hook_max_attempts=
+        args.recovery_audit_escalation_hook_max_attempts,
+        recovery_audit_escalation_hook_retry_after_cycles=
+        args.recovery_audit_escalation_hook_retry_after_cycles)
     try:
         if args.loop:
             stop_flag = {"requested": False}
