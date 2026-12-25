@@ -1,4 +1,5 @@
-"""M67 slice 1 (#443): guardian_cycle opt-in recovery-audit stage.
+"""M67 slice 1 (#443) + M68 slice 1 (#448): guardian_cycle opt-in
+recovery-audit stage and findings persistence/streak/escalation.
 
 Fake sampler + fake clocks (same fixture style as
 test_guardian_cycle_recovery). The recovery ledger fixtures are
@@ -298,13 +299,16 @@ class HistoryTests(AuditCycleBase):
         entries = [e for e in self.history_entries()
                    if e["kind"] == "cycle"]
         self.assertEqual(len(entries), 2)
-        for entry in entries:
+        for index, entry in enumerate(entries, 1):
             self.assertEqual(entry["status"], "ok")
             self.assertEqual(entry["recovery_audit_counts"], {
                 "rows": 2, "corrupt_lines": 1, "orphans": 1,
                 "anomalies": 0, "plans_consumed": 1,
                 "paired_results": 0, "legacy_results": 0,
-                "findings": 1})
+                "findings": 1, "findings_streak": index,
+                "findings_unchanged_streak": index})
+            self.assertTrue(
+                entry["recovery_audit_findings_fingerprint"])
         summary = gc.summarize_history(self.history_entries())
         audit = summary["recovery_audit"]
         self.assertEqual(audit["cycles"], 2)
@@ -417,6 +421,165 @@ class ValidationTests(AuditCycleBase):
         self.assertTrue(audit["findings"])
         self.assertEqual(audit["counts"]["orphans"], 1)
         self.assertEqual(audit["orphans_still_cooling"], 1)
+
+
+class FindingsPersistenceTests(AuditCycleBase):
+    """M68 (#448): fingerprint identity, streaks, escalation."""
+
+    def run_supervised(self, cycles, sleep_fn=None, **kwargs):
+        kwargs.setdefault("recovery_audit_ledger", self.ledger)
+        return gc.run_supervised(
+            self.state, interval=1, max_cycles=cycles, now=NOW,
+            sleep_fn=sleep_fn or (lambda s: None),
+            sample_fn=fake_sample(), policy=POLICY, host_id="host-a",
+            subjects=["resource:host-a"], **kwargs)
+
+    def cycle_entries(self):
+        return [e for e in self.history_entries()
+                if e["kind"] == "cycle"]
+
+    def test_fingerprint_stable_across_cycles_and_null_when_clean(self):
+        self.write_ledger([marker(), row("action_started")])
+        first = self.run_enabled(now=NOW)
+        second = self.run_enabled(now=NOW + 3600)
+        fp1 = first["recovery_audit"]["findings_fingerprint"]
+        fp2 = second["recovery_audit"]["findings_fingerprint"]
+        self.assertTrue(fp1)
+        self.assertEqual(len(fp1), 16)
+        # Age grew by an hour; identity did not change.
+        self.assertEqual(fp1, fp2)
+        self.assertNotEqual(
+            first["recovery_audit"]["oldest_orphan_age_s"],
+            second["recovery_audit"]["oldest_orphan_age_s"])
+        self.append_ledger(row("executed", ts=NOW - 90))
+        third = self.run_enabled(now=NOW + 7200)
+        self.assertIsNone(
+            third["recovery_audit"]["findings_fingerprint"])
+
+    def test_fingerprint_changes_when_finding_set_changes(self):
+        self.write_ledger([marker(), row("action_started")])
+        before = self.run_enabled(
+        )["recovery_audit"]["findings_fingerprint"]
+        with open(self.ledger, "a", encoding="utf-8") as fh:
+            fh.write("{torn\n")
+        after = self.run_enabled(
+        )["recovery_audit"]["findings_fingerprint"]
+        self.assertNotEqual(before, after)
+
+    def test_streaks_escalation_and_summary(self):
+        self.write_ledger([marker(), row("action_started")])
+        calls = {"n": 0}
+
+        def mutate(_seconds):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                # Finding set changes before cycle 4 (index 3).
+                with open(self.ledger, "a", encoding="utf-8") as fh:
+                    fh.write("{torn\n")
+            elif calls["n"] == 4:
+                # Operator resolution before cycle 5: rewrite clean.
+                self.write_ledger([marker(), row("action_started"),
+                                   row("executed", ts=NOW - 90)])
+
+        result = self.run_supervised(
+            5, sleep_fn=mutate,
+            recovery_audit_escalate_after_cycles=3)
+        self.assertEqual(result["status"], "ok")
+        entries = self.cycle_entries()
+        counts = [e["recovery_audit_counts"] for e in entries]
+        self.assertEqual([c["findings_streak"] for c in counts],
+                         [1, 2, 3, 4, 0])
+        self.assertEqual(
+            [c["findings_unchanged_streak"] for c in counts],
+            [1, 2, 3, 1, 0])
+        self.assertEqual([c["findings_escalated"] for c in counts],
+                         [0, 0, 1, 0, 0])
+        fps = [e["recovery_audit_findings_fingerprint"]
+               for e in entries]
+        self.assertEqual(fps[0], fps[1])
+        self.assertEqual(fps[1], fps[2])
+        self.assertNotEqual(fps[2], fps[3])
+        self.assertIsNone(fps[4])
+        summary = gc.summarize_history(
+            self.history_entries())["recovery_audit"]
+        self.assertEqual(summary["cycles_with_findings"], 4)
+        self.assertEqual(summary["findings_streak_current"], 0)
+        self.assertEqual(summary["findings_streak_max"], 4)
+        self.assertEqual(summary["findings_unchanged_streak_max"], 3)
+        self.assertEqual(summary["cycles_escalated"], 1)
+        self.assertEqual(summary["distinct_findings_fingerprints"], 2)
+        self.assertIsNone(summary["last_findings_fingerprint"])
+
+    def test_no_escalation_key_when_option_unset(self):
+        self.write_ledger([marker(), row("action_started")])
+        self.run_supervised(2)
+        for entry in self.cycle_entries():
+            self.assertNotIn("findings_escalated",
+                             entry["recovery_audit_counts"])
+        summary = gc.summarize_history(
+            self.history_entries())["recovery_audit"]
+        self.assertNotIn("cycles_escalated", summary)
+
+    def test_pre_m68_history_summary_byte_identical(self):
+        entries = [
+            {"kind": "cycle", "status": "ok",
+             "recovery_audit_counts": {"orphans": 1, "findings": 1}},
+            {"kind": "cycle", "status": "ok",
+             "recovery_audit_counts": {"orphans": 0, "findings": 0}},
+        ]
+        audit = gc.summarize_history(entries)["recovery_audit"]
+        self.assertEqual(set(audit),
+                         {"cycles", "cycles_with_findings", "last",
+                          "max"})
+
+    def test_malformed_m68_fields_ignored_per_field(self):
+        entries = [
+            {"kind": "cycle", "status": "ok",
+             "recovery_audit_counts": {
+                 "orphans": 1, "findings": 1, "findings_streak": "x",
+                 "findings_unchanged_streak": 2,
+                 "findings_escalated": True},
+             "recovery_audit_findings_fingerprint": 42},
+            {"kind": "cycle", "status": "ok",
+             "recovery_audit_counts": {
+                 "orphans": 1, "findings": 1, "findings_streak": 3},
+             "recovery_audit_findings_fingerprint": "abc123"},
+        ]
+        audit = gc.summarize_history(entries)["recovery_audit"]
+        self.assertNotIn("cycles_escalated", audit)
+        self.assertEqual(audit["findings_streak_current"], 3)
+        self.assertEqual(audit["findings_unchanged_streak_max"], 2)
+        self.assertEqual(audit["distinct_findings_fingerprints"], 1)
+        self.assertEqual(audit["last_findings_fingerprint"], "abc123")
+
+    def test_escalate_validation(self):
+        for kwargs in (
+                {"recovery_audit_escalate_after_cycles": 3},
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": 0},
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": -2},
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": True},
+                {"recovery_audit_ledger": self.ledger,
+                 "recovery_audit_escalate_after_cycles": 1.5}):
+            with self.assertRaises(ValueError, msg=repr(kwargs)):
+                self.run_one(**kwargs)
+        for extra in (["--recovery-audit-escalate-after-cycles", "3"],
+                      ["--recovery-audit-ledger", self.ledger,
+                       "--recovery-audit-escalate-after-cycles", "0"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = gc.main(["--state-dir", self.state] + extra,
+                               sample_fn=fake_sample())
+            self.assertEqual(code, 2, extra)
+        # Non-integer: argparse itself exits 2.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                gc.main(["--state-dir", self.state,
+                         "--recovery-audit-ledger", self.ledger,
+                         "--recovery-audit-escalate-after-cycles", "x"],
+                        sample_fn=fake_sample())
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":
