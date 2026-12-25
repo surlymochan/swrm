@@ -610,5 +610,55 @@ class ScanPayloadTests(FingerprintCycleBase):
         self.assertEqual(summary["counts"]["new"], 1)
 
 
+class HookRetryCycleTests(FingerprintCycleBase):
+    """M71 slice 1 (#463): cycle passthrough of bounded retry."""
+
+    def plan_runner(self, plan):
+        def runner(argv, context, timeout):
+            self.hook_calls.append((argv, context, timeout))
+            code = plan[min(len(self.hook_calls) - 1,
+                            len(plan) - 1)]
+            return {"returncode": code, "output": b"out"}
+        return runner
+
+    def test_failed_hook_retried_next_cycle_then_deduped(self):
+        self.drain()
+        runner = self.plan_runner([7, 0])
+        kwargs = dict(fingerprint_hook_runner=runner,
+                      fingerprint_hook_max_attempts=3,
+                      fingerprint_hook_retry_after_cycles=1)
+        report = self.run_enabled(now=NOW, **kwargs)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(
+            report["fingerprint"]["counts"]["diagnosis_failed"], 1)
+        report = self.run_enabled(now=NOW + 60, **kwargs)
+        self.assertEqual(len(self.hook_calls), 2)
+        self.assertEqual(
+            report["fingerprint"]["counts"]["diagnosis_done"], 1)
+        diag = self.only_entry()["diagnosis"]
+        self.assertEqual((diag["status"], diag["attempts"]),
+                         ("done", 2))
+        self.run_enabled(now=NOW + 120, **kwargs)
+        self.assertEqual(len(self.hook_calls), 2)
+
+    def test_retry_config_errors_exit_2_and_raise(self):
+        self.drain()
+        # Retry options without registry: passthrough error.
+        with self.assertRaises(ValueError):
+            self.run_one(fingerprint_hook_max_attempts=3)
+        # Retry options without hook argv.
+        with self.assertRaises(ValueError):
+            self.run_one(fingerprint_registry=self.registry,
+                         fingerprint_hook_max_attempts=3)
+        # Cooldown without attempt bound.
+        with self.assertRaises(ValueError):
+            self.run_enabled(
+                fingerprint_hook_retry_after_cycles=2)
+        # CLI: retry flag without registry/hook exits 2.
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = gc.main(["--state-dir", self.state,
+                          "--fingerprint-hook-max-attempts", "3"])
+        self.assertEqual(rc, 2)
+
 if __name__ == "__main__":
     unittest.main()

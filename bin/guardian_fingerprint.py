@@ -73,6 +73,26 @@ that is never re-fired, rather than a duplicate diagnosis. At most
 MAX_HOOK_RUNS_PER_SCAN hooks run per scan; excess candidates stay
 ``pending`` for the next scan.
 
+Bounded retry (M71 slice 1, #463): opt-in
+``--diagnosis-hook-max-attempts`` (with
+``--diagnosis-hook-retry-after-scans``, default 1), mirroring the
+M70 recovery-audit escalation-hook retry. Without the options the
+M55 at-most-once behaviour and the registry/summary shapes are
+exactly unchanged. With them, a failed/timed-out/spawn-error
+attempt is retried on a later scan where the entry is seen again,
+after the retry-after-scans cooldown, until it succeeds (then
+deduped as ``done``) or attempts are exhausted (recorded as
+``status: exhausted``, visible in the registry and in
+``counts.diagnosis_exhausted``, no further firing). The attempt
+count is persisted in the pre-hook ``running`` record before the
+hook executes, so a crash mid-hook consumes that attempt: a
+leftover ``running`` record counts as an interrupted attempt and
+can never push the episode past the bound after a restart. A
+pre-M71 ``failed``/``timeout`` record (no attempt count) counts as
+one attempt already made. Retry options without a hook, a
+cooldown without an attempt bound, and non-integer or < 1 values
+are configuration errors (exit 2), never silently ignored.
+
 Reopen cooldown (M56 slice 1, #388): opt-in
 ``--reopen-cooldown-seconds`` (default 0). With 0, behaviour is
 exactly M55: a resolved fingerprint that reappears always starts a
@@ -444,6 +464,21 @@ def load_registry(path):
             raise RegistryError(
                 "fingerprint registry entry %r has a malformed "
                 "last_flap_at; refusing to overwrite it" % fingerprint)
+        # M71 retry fields are optional (pre-M71 registries and
+        # retryless runs lack them) but, when present, must be
+        # well-formed: a corrupt attempt count must never reset
+        # the bound and re-fire the hook.
+        diagnosis = entry.get("diagnosis")
+        if isinstance(diagnosis, dict):
+            for field in ("attempts", "retry_in_scans"):
+                value = diagnosis.get(field)
+                if value is not None and (
+                        isinstance(value, bool)
+                        or not isinstance(value, int) or value < 0):
+                    raise RegistryError(
+                        "fingerprint registry entry %r has a "
+                        "malformed diagnosis.%s; refusing to "
+                        "overwrite it" % (fingerprint, field))
     # M57 tombstones are optional (pre-M57 registries lack the key)
     # but, when present, must be well-formed.
     tombstones = data.get("tombstones", {})
@@ -580,7 +615,42 @@ def clamp_hook_timeout(value):
     return float(value)
 
 
-def _run_hook(hook_argv, entry, timeout, now, runner=None):
+def validate_hook_retry(hook_argv, max_attempts=None,
+                        retry_after_scans=None):
+    """Normalized (max_attempts, retry_after_scans) or raise.
+
+    ``(None, None)`` means bounded retry is disabled: exact M55
+    at-most-once behaviour. Mirrors the M70 escalation-hook rules:
+    retry options require a configured hook, a cooldown without an
+    attempt bound is not a bounded retry, and values must be
+    integers >= 1 -- illegal values fail loud (exit 2), never
+    silently clamped or ignored. ``retry_after_scans`` defaults
+    to 1 (retry on the next scan that sees the entry).
+    """
+    for name, value in (
+            ("diagnosis hook max attempts", max_attempts),
+            ("diagnosis hook retry-after-scans", retry_after_scans)):
+        if value is not None and hook_argv is None:
+            raise ValueError(
+                "%s requires a diagnosis hook" % name)
+        if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, int) or value < 1):
+            raise ValueError(
+                "%s must be an integer >= 1" % name)
+    if retry_after_scans is not None and max_attempts is None:
+        raise ValueError(
+            "diagnosis hook retry-after-scans requires diagnosis "
+            "hook max attempts: a cooldown without an attempt "
+            "bound is not a bounded retry")
+    if max_attempts is None:
+        return None, None
+    return max_attempts, (retry_after_scans
+                          if retry_after_scans is not None else 1)
+
+
+def _run_hook(hook_argv, entry, timeout, now, runner=None,
+              attempt=None, max_attempts=None):
     """Run the diagnosis hook once for ``entry``; return diagnosis.
 
     Never raises for hook failure/timeout/spawn error: those are
@@ -596,6 +666,11 @@ def _run_hook(hook_argv, entry, timeout, now, runner=None):
         "first_seen": entry["first_seen"],
         "seen_count": entry["seen_count"],
     }
+    if max_attempts is not None:
+        # Bounded retry only (M71): the retryless context shape
+        # is unchanged.
+        context["attempt"] = attempt
+        context["max_attempts"] = max_attempts
     values = {"fingerprint": entry["fingerprint"],
               "subject": entry["subject"],
               "episode": str(entry["episode"])}
@@ -643,7 +718,8 @@ def _run_hook(hook_argv, entry, timeout, now, runner=None):
 
 def scan(payload, registry, now=None, hook_argv=None,
          hook_timeout=None, hook_runner=None, persist_fn=None,
-         reopen_cooldown_seconds=0, resolved_retention_seconds=0):
+         reopen_cooldown_seconds=0, resolved_retention_seconds=0,
+         hook_max_attempts=None, hook_retry_after_scans=None):
     """Apply one poll of decisions to ``registry`` (mutated in place).
 
     Returns the scan summary dict. ``now`` is epoch seconds
@@ -658,9 +734,13 @@ def scan(payload, registry, now=None, hook_argv=None,
     within the cooldown window; see the module docstring.
     ``resolved_retention_seconds`` (M57, default 0 = M56 behaviour)
     prunes long-resolved entries to tombstones; see the module
-    docstring.
+    docstring. ``hook_max_attempts`` / ``hook_retry_after_scans``
+    (M71, default None = M55 at-most-once) opt into bounded retry
+    of failed attempts; see the module docstring.
     """
     hook_argv = validate_hook_argv(hook_argv)
+    hook_max_attempts, hook_retry_after_scans = validate_hook_retry(
+        hook_argv, hook_max_attempts, hook_retry_after_scans)
     hook_timeout = clamp_hook_timeout(hook_timeout)
     cooldown = validate_reopen_cooldown(reopen_cooldown_seconds)
     retention = validate_resolved_retention(
@@ -784,13 +864,66 @@ def scan(payload, registry, now=None, hook_argv=None,
     # entries are deliberately not candidates: a flap scan never
     # triggers the hook (a still-pending diagnosis waits for a
     # later repeat scan, still at most once for the episode).
+    # With bounded retry (M71), failed/timeout entries seen again
+    # become candidates once their retry cooldown elapses, until
+    # success (done, deduped) or exhaustion; a leftover "running"
+    # record (crash mid-hook; the registry lock means no live peer
+    # can be running it) counts as an interrupted attempt already
+    # consumed, so a restart can never exceed the bound.
     seen = new + repeat
-    candidates = [fp for fp in seen
-                  if (entries[fp].get("diagnosis") or {}).get(
-                      "status") == "pending"]
+    retry = hook_max_attempts is not None
     diagnosis_results = []
+    candidates = []  # (fingerprint, attempt_about_to_run)
+    for fingerprint in seen:
+        entry = entries[fingerprint]
+        diagnosis = entry.get("diagnosis") or {}
+        status = diagnosis.get("status")
+        if status == "pending":
+            candidates.append((fingerprint, 1))
+            continue
+        if not retry or status not in ("failed", "timeout",
+                                       "running"):
+            continue
+        attempts = diagnosis.get("attempts")
+        if not isinstance(attempts, int) \
+                or isinstance(attempts, bool) or attempts < 1:
+            attempts = 1  # pre-M71 record: one attempt already made
+        if attempts >= hook_max_attempts:
+            if status != "exhausted":
+                diagnosis = dict(diagnosis)
+                diagnosis["status"] = "exhausted"
+                diagnosis["attempts"] = attempts
+                diagnosis["retry_in_scans"] = 0
+                entry["diagnosis"] = diagnosis
+                diagnosis_results.append({
+                    "fingerprint": fingerprint,
+                    "episode": entry["episode"],
+                    "status": "exhausted",
+                    "attempts": attempts})
+            continue
+        if status == "running":
+            # Interrupted attempt: keep its consumed count, mark
+            # it failed, and let the stored cooldown govern the
+            # retry like any other failed attempt.
+            diagnosis = dict(diagnosis)
+            diagnosis["status"] = "failed"
+            diagnosis["attempts"] = attempts
+            diagnosis.setdefault("retry_in_scans",
+                                 hook_retry_after_scans)
+            diagnosis["error"] = (
+                "interrupted: previous attempt left running "
+                "(crash mid-hook); attempt counted")
+            entry["diagnosis"] = diagnosis
+        retry_in = diagnosis.get("retry_in_scans")
+        if retry_in is not None and retry_in > 1:
+            diagnosis = dict(entry["diagnosis"])
+            diagnosis["attempts"] = attempts
+            diagnosis["retry_in_scans"] = retry_in - 1
+            entry["diagnosis"] = diagnosis
+            continue
+        candidates.append((fingerprint, attempts + 1))
     if hook_argv is None:
-        for fingerprint in candidates:
+        for fingerprint, _attempt in candidates:
             entries[fingerprint]["diagnosis"] = {
                 "status": "skipped", "ran_at": None,
                 "exit_code": None, "digest": None}
@@ -800,23 +933,46 @@ def scan(payload, registry, now=None, hook_argv=None,
                 "status": "skipped"})
     elif candidates:
         runnable = candidates[:MAX_HOOK_RUNS_PER_SCAN]
-        for fingerprint in runnable:
-            entries[fingerprint]["diagnosis"] = {
+        for fingerprint, attempt in runnable:
+            running = {
                 "status": "running", "ran_at": now,
                 "exit_code": None, "digest": None}
+            if retry:
+                # Persist the consumed attempt before executing:
+                # a crash mid-hook leaves "running" with the
+                # count already incremented, never a free retry.
+                running["attempts"] = attempt
+                running["retry_in_scans"] = hook_retry_after_scans
+            entries[fingerprint]["diagnosis"] = running
         if persist_fn is not None:
             # Persist intent before executing: a crash mid-hook
             # leaves terminal "running", never a duplicate run.
             persist_fn(registry)
-        for fingerprint in runnable:
+        for fingerprint, attempt in runnable:
             entry = entries[fingerprint]
-            entry["diagnosis"] = _run_hook(
+            result = _run_hook(
                 hook_argv, entry, hook_timeout, now,
-                runner=hook_runner)
-            diagnosis_results.append({
+                runner=hook_runner,
+                attempt=attempt if retry else None,
+                max_attempts=hook_max_attempts)
+            if retry:
+                result["attempts"] = attempt
+                if result["status"] == "done":
+                    result["retry_in_scans"] = 0
+                elif attempt >= hook_max_attempts:
+                    result["status"] = "exhausted"
+                    result["retry_in_scans"] = 0
+                else:
+                    result["retry_in_scans"] = \
+                        hook_retry_after_scans
+            entry["diagnosis"] = result
+            record = {
                 "fingerprint": fingerprint,
                 "episode": entry["episode"],
-                "status": entry["diagnosis"]["status"]})
+                "status": result["status"]}
+            if retry:
+                record["attempts"] = attempt
+            diagnosis_results.append(record)
 
     # Retention/GC (M57): prune long-resolved entries to
     # tombstones. Runs last, after pause/resolve/diagnosis, so an
@@ -888,6 +1044,10 @@ def scan(payload, registry, now=None, hook_argv=None,
         if r["status"] in ("failed", "timeout"))
     summary["counts"]["diagnosis_skipped"] = sum(
         1 for r in diagnosis_results if r["status"] == "skipped")
+    if retry:
+        summary["counts"]["diagnosis_exhausted"] = sum(
+            1 for r in diagnosis_results
+            if r["status"] == "exhausted")
     return summary
 
 
@@ -895,7 +1055,9 @@ def scan_payload(payload, registry_path, now=None,
                  hook_argv=None, hook_timeout=None, hook_runner=None,
                  reopen_cooldown_seconds=0,
                  resolved_retention_seconds=0,
-                 lock_timeout_seconds=None):
+                 lock_timeout_seconds=None,
+                 hook_max_attempts=None,
+                 hook_retry_after_scans=None):
     """Scan an in-memory decisions payload against the registry.
 
     This is the ``scan_files`` core without the decisions file
@@ -917,6 +1079,8 @@ def scan_payload(payload, registry_path, now=None,
     Returns the scan summary dict.
     """
     hook_argv = validate_hook_argv(hook_argv)
+    hook_max_attempts, hook_retry_after_scans = validate_hook_retry(
+        hook_argv, hook_max_attempts, hook_retry_after_scans)
     hook_timeout = clamp_hook_timeout(hook_timeout)
     reopen_cooldown_seconds = validate_reopen_cooldown(
         reopen_cooldown_seconds)
@@ -930,6 +1094,8 @@ def scan_payload(payload, registry_path, now=None,
             hook_timeout=hook_timeout, hook_runner=hook_runner,
             reopen_cooldown_seconds=reopen_cooldown_seconds,
             resolved_retention_seconds=resolved_retention_seconds,
+            hook_max_attempts=hook_max_attempts,
+            hook_retry_after_scans=hook_retry_after_scans,
             persist_fn=lambda reg: atomic_write_json(
                 registry_path, reg))
         atomic_write_json(registry_path, registry)
@@ -940,7 +1106,9 @@ def scan_files(decisions_path, registry_path, now=None,
                hook_argv=None, hook_timeout=None, hook_runner=None,
                reopen_cooldown_seconds=0,
                resolved_retention_seconds=0,
-               lock_timeout_seconds=None):
+               lock_timeout_seconds=None,
+               hook_max_attempts=None,
+               hook_retry_after_scans=None):
     """Load decisions + registry, scan, persist registry atomically.
 
     Reads the decisions file and delegates to :func:`scan_payload`
@@ -954,6 +1122,8 @@ def scan_files(decisions_path, registry_path, now=None,
     # Validate first, exactly as before the scan_payload split, so
     # a configuration error still wins over a decisions-file error.
     hook_argv = validate_hook_argv(hook_argv)
+    hook_max_attempts, hook_retry_after_scans = validate_hook_retry(
+        hook_argv, hook_max_attempts, hook_retry_after_scans)
     hook_timeout = clamp_hook_timeout(hook_timeout)
     reopen_cooldown_seconds = validate_reopen_cooldown(
         reopen_cooldown_seconds)
@@ -967,7 +1137,9 @@ def scan_files(decisions_path, registry_path, now=None,
         hook_timeout=hook_timeout, hook_runner=hook_runner,
         reopen_cooldown_seconds=reopen_cooldown_seconds,
         resolved_retention_seconds=resolved_retention_seconds,
-        lock_timeout_seconds=lock_timeout_seconds)
+        lock_timeout_seconds=lock_timeout_seconds,
+        hook_max_attempts=hook_max_attempts,
+        hook_retry_after_scans=hook_retry_after_scans)
 
 
 def main(argv=None):
@@ -1028,6 +1200,19 @@ def main(argv=None):
         default=DEFAULT_HOOK_TIMEOUT_S,
         help="diagnosis hook timeout seconds (default %g, max %g)"
              % (DEFAULT_HOOK_TIMEOUT_S, MAX_HOOK_TIMEOUT_S))
+    scan_cmd.add_argument(
+        "--diagnosis-hook-max-attempts", type=int,
+        help="opt-in bounded retry for the diagnosis hook (M71): "
+             "a failed/timed-out attempt is retried on later scans "
+             "until it succeeds (then deduped) or attempts are "
+             "exhausted (recorded as status exhausted); requires "
+             "--diagnosis-hook-json. Unset: at most once per "
+             "episode (M55 behaviour)")
+    scan_cmd.add_argument(
+        "--diagnosis-hook-retry-after-scans", type=int,
+        help="diagnosis hook retry cooldown in scans that see the "
+             "entry (default 1 = next such scan); requires "
+             "--diagnosis-hook-max-attempts")
     args = parser.parse_args(argv)
 
     if args.now is not None and not math.isfinite(args.now):
@@ -1050,7 +1235,10 @@ def main(argv=None):
             reopen_cooldown_seconds=args.reopen_cooldown_seconds,
             resolved_retention_seconds=(
                 args.resolved_retention_seconds),
-            lock_timeout_seconds=args.lock_timeout_seconds)
+            lock_timeout_seconds=args.lock_timeout_seconds,
+            hook_max_attempts=args.diagnosis_hook_max_attempts,
+            hook_retry_after_scans=(
+                args.diagnosis_hook_retry_after_scans))
     except (RegistryError, OSError, ValueError) as error:
         print("guardian_fingerprint: %s" % error, file=sys.stderr)
         return 2
