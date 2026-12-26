@@ -137,6 +137,28 @@ Hard guardrails:
   (M73 horizon). Without the flag, cooldown state still
   never expires and behaviour is exactly M73.
 
+- Bounded hook execution (M75): a hook's stdout/stderr are
+  drained streaming and only a bounded tail buffer is kept
+  (the recorded tail is still the last ``TAIL_CHARS``
+  characters), with total observed bytes counted; output
+  beyond the buffer is discarded and marked
+  ``hook_output_truncated`` on the result row, so a spewing
+  hook cannot OOM the executor mid-plan (previously the
+  whole output was captured in memory before tailing). The
+  hook runs in its own session/process group with stdin
+  from DEVNULL; on timeout the whole group is terminated
+  (SIGTERM, bounded grace, then SIGKILL), so a child the
+  hook spawned cannot act after the ledger recorded
+  ``timeout`` -- previously only the direct child was
+  killed and grandchildren survived. After the hook exits,
+  draining waits only a bounded grace, so a grandchild
+  holding the pipes cannot stall the executor. Small-output
+  hooks keep exactly the pre-M75 result shape; spawn
+  failure and non-zero exit semantics are unchanged.
+  (Windows has no process groups in stdlib: the hook gets
+  a new process group and timeout terminates the hook
+  itself; tree reclamation there is best-effort.)
+
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
 changes; this is a new standalone entry, like the planner.
@@ -155,9 +177,11 @@ import json
 import os
 import re
 import math
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -169,6 +193,15 @@ MAX_PLAN_ACTIONS = 1000
 MAX_TIMEOUT_S = 3600
 DEFAULT_TIMEOUT_S = 60
 TAIL_CHARS = 500
+# M75 bounded hook execution: per-stream tail buffer kept in
+# memory while draining (comfortably decodes TAIL_CHARS even
+# for 4-byte UTF-8), the SIGTERM grace before SIGKILLing a
+# timed-out hook's process group, and the drain grace after
+# the hook exits before a pipe-holding grandchild is cut off.
+HOOK_TAIL_BUFFER_BYTES = 8192
+HOOK_KILL_GRACE_S = 2.0
+HOOK_DRAIN_GRACE_S = 1.0
+_HOOK_READ_CHUNK = 65536
 MAX_FUTURE_SKEW_S = 60
 DEFAULT_LOCK_TIMEOUT_S = 30.0
 MAX_LOCK_TIMEOUT_S = 3600.0
@@ -1139,6 +1172,136 @@ def _tail(text):
     return text[-TAIL_CHARS:]
 
 
+class _HookStreamSink:
+    """Bounded tail sink for one hook stream (M75).
+
+    Keeps only the last ``HOOK_TAIL_BUFFER_BYTES`` bytes and
+    counts every observed byte, so executor memory is
+    independent of hook output volume.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tail = bytearray()
+        self.total_bytes = 0
+        self.discarded = False
+
+    def feed(self, chunk):
+        with self._lock:
+            self.total_bytes += len(chunk)
+            self._tail.extend(chunk)
+            overflow = len(self._tail) - HOOK_TAIL_BUFFER_BYTES
+            if overflow > 0:
+                del self._tail[:overflow]
+                self.discarded = True
+
+    def snapshot(self):
+        with self._lock:
+            return (bytes(self._tail), self.total_bytes,
+                    self.discarded)
+
+
+def _drain_hook_stream(stream, sink):
+    """Drain one hook pipe into ``sink`` until EOF (M75)."""
+    try:
+        fd = stream.fileno()
+        while True:
+            chunk = os.read(fd, _HOOK_READ_CHUNK)
+            if not chunk:
+                return
+            sink.feed(chunk)
+    except OSError:
+        return  # pipe closed under us (drain-grace cutoff)
+
+
+def _signal_hook_tree(proc, sig):
+    """Signal the hook's whole process group (M75).
+
+    POSIX: the hook leads its own session/group, so killpg
+    reaches children it spawned. Windows stdlib has no
+    killpg; terminate/kill the hook itself (best-effort).
+    """
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass  # group already gone; fall through to proc
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _run_hook_bounded(argv, timeout_s):
+    """Run one hook with bounded output and tree timeout (M75).
+
+    Returns a dict: ``returncode`` (None on timeout),
+    ``timed_out``, ``stdout_tail`` / ``stderr_tail`` (last
+    ``TAIL_CHARS`` characters), ``stdout_bytes`` /
+    ``stderr_bytes`` (observed totals) and ``truncated``
+    (output was discarded past the tail buffer, or a stream
+    was still open at the drain-grace cutoff). Raises
+    ``OSError`` when the hook cannot start, as before.
+    """
+    popen_kwargs = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_kwargs["creationflags"] = \
+            subprocess.CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(
+        argv, shell=False, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        **popen_kwargs)
+    sinks = {"stdout": _HookStreamSink(),
+             "stderr": _HookStreamSink()}
+    readers = []
+    for name in ("stdout", "stderr"):
+        reader = threading.Thread(
+            target=_drain_hook_stream,
+            args=(getattr(proc, name), sinks[name]),
+            daemon=True)
+        reader.start()
+        readers.append(reader)
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        returncode = None
+        _signal_hook_tree(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=HOOK_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            _signal_hook_tree(proc, signal.SIGKILL)
+            proc.wait()
+    # Bounded drain: normally EOF follows exit at once; a
+    # grandchild inheriting the pipes must not stall us.
+    deadline = time.monotonic() + HOOK_DRAIN_GRACE_S
+    for reader in readers:
+        reader.join(max(0.0, deadline - time.monotonic()))
+    truncated = any(reader.is_alive() for reader in readers)
+    if truncated:
+        for name in ("stdout", "stderr"):
+            try:
+                getattr(proc, name).close()
+            except OSError:
+                pass
+    outcome = {"returncode": returncode, "timed_out": timed_out}
+    for name in ("stdout", "stderr"):
+        tail_bytes, total, discarded = sinks[name].snapshot()
+        outcome[name + "_tail"] = _tail(
+            tail_bytes.decode("utf-8", "replace"))
+        outcome[name + "_bytes"] = total
+        truncated = truncated or discarded
+    outcome["truncated"] = truncated
+    return outcome
+
+
 def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                  now=None, lock_timeout_seconds=None,
                  ledger_max_entries=None,
@@ -1396,30 +1559,34 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                 from error
         started = time.monotonic()
         try:
-            proc = subprocess.run(
-                argv, shell=False, timeout=hook["timeout_s"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True)
-            record["exit_code"] = proc.returncode
-            record["stdout_tail"] = _tail(proc.stdout)
-            record["stderr_tail"] = _tail(proc.stderr)
-            if proc.returncode == 0:
-                record["result"] = "executed"
-                record["reason"] = "hook exited 0"
+            hook_outcome = _run_hook_bounded(argv, hook["timeout_s"])
+            record["stdout_tail"] = hook_outcome["stdout_tail"]
+            record["stderr_tail"] = hook_outcome["stderr_tail"]
+            if hook_outcome["truncated"]:
+                # M75: output was discarded past the bounded
+                # tail buffer (or a stream outlived the drain
+                # grace); counts are observed bytes. Absent
+                # for small-output hooks (pre-M75 shape).
+                record["hook_output_truncated"] = True
+                record["stdout_bytes"] = \
+                    hook_outcome["stdout_bytes"]
+                record["stderr_bytes"] = \
+                    hook_outcome["stderr_bytes"]
+            if hook_outcome["timed_out"]:
+                record["result"] = "timeout"
+                record["reason"] = "hook exceeded timeout_s %.3g; " \
+                                   "recorded, not retried" \
+                                   % hook["timeout_s"]
             else:
-                record["result"] = "failed"
-                record["reason"] = "hook exited %d; recorded, not " \
-                                   "retried" % proc.returncode
-        except subprocess.TimeoutExpired as error:
-            record["result"] = "timeout"
-            record["reason"] = "hook exceeded timeout_s %.3g; " \
-                               "recorded, not retried" % hook["timeout_s"]
-            record["stdout_tail"] = _tail(
-                error.stdout.decode("utf-8", "replace")
-                if isinstance(error.stdout, bytes) else error.stdout)
-            record["stderr_tail"] = _tail(
-                error.stderr.decode("utf-8", "replace")
-                if isinstance(error.stderr, bytes) else error.stderr)
+                record["exit_code"] = hook_outcome["returncode"]
+                if hook_outcome["returncode"] == 0:
+                    record["result"] = "executed"
+                    record["reason"] = "hook exited 0"
+                else:
+                    record["result"] = "failed"
+                    record["reason"] = \
+                        "hook exited %d; recorded, not retried" \
+                        % hook_outcome["returncode"]
         except OSError as error:
             record["result"] = "failed"
             record["reason"] = "hook could not start: %s; recorded, " \
