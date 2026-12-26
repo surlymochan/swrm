@@ -78,7 +78,8 @@ import guardian_recovery_exec as executor  # noqa: E402
 SCHEMA = "guardian-recovery-audit/1"
 RESULT_RESULTS = ("executed", "failed", "timeout")
 KNOWN_RESULTS = RESULT_RESULTS + (
-    "rejected", "plan_consumed", "action_started")
+    "rejected", "plan_consumed", "action_started",
+    executor.CHECKPOINT_RESULT)
 PREVIEW_CHARS = 80
 
 
@@ -129,13 +130,49 @@ def _row_ref(row):
 
 def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
                plan=None):
-    """Reconcile parsed ledger rows. Pure; no I/O."""
-    anomalies = []
-    counts = collections.Counter()
-    first_started_at = None
+    """Reconcile parsed ledger rows. Pure; no I/O.
+
+    M73 ``ledger_checkpoint`` rows merge their pruned-prefix
+    aggregate with the retained tail; plain rows are reported
+    by logical line number (checkpoint pruned rows counted),
+    so the report reproduces the unpruned ledger's counts,
+    orphans, anomalies and plan check. Without a checkpoint
+    the report is exactly pre-M73.
+    """
+    seeds = []
+    plain = []
+    malformed = []
+    counter = 0
     for row in rows:
+        if row.get("result") == executor.CHECKPOINT_RESULT:
+            try:
+                seed = executor._checkpoint_seed(row)
+            except ValueError:
+                malformed.append({
+                    "line": row["_line"],
+                    "result": executor.CHECKPOINT_RESULT,
+                    "action": None, "subject": None,
+                    "fingerprint": None, "plan_fingerprint": None,
+                    "executed_at": None,
+                    "kind": "malformed_checkpoint"})
+                continue
+            seeds.append(seed)
+            counter += seed["pruned_rows"]
+        else:
+            counter += 1
+            row = dict(row)
+            row["_line"] = counter
+            plain.append(row)
+    seed = executor._merge_seeds(seeds)
+    has_checkpoint = bool(seeds or malformed)
+
+    anomalies = list(seed["anomalies"]) + malformed
+    counts = collections.Counter(seed["by_result"])
+    first_started_at = seed["first_started_at"]
+    for row in plain:
         result = row.get("result")
-        counts[result if isinstance(result, str) else "<missing>"] += 1
+        counts[result if isinstance(result, str)
+               else "<missing>"] += 1
         if result == "action_started" and _is_number(
                 row.get("executed_at")):
             ts = float(row["executed_at"])
@@ -143,8 +180,8 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
                 first_started_at = ts
 
     # Field-shape and ordering anomalies.
-    previous_ts = None
-    for row in rows:
+    previous_ts = seed["last_executed_at"]
+    for row in plain:
         result = row.get("result")
         ts = row.get("executed_at")
         if result not in KNOWN_RESULTS:
@@ -168,9 +205,10 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
                 dict(_row_ref(row), kind="missing_plan_fingerprint"))
 
     # Plan consumption markers.
-    consumed = {}
-    rows_by_plan = collections.Counter()
-    for row in rows:
+    consumed = {pfp: info["line"]
+                for pfp, info in seed["consumed"].items()}
+    rows_by_plan = collections.Counter(seed["plan_row_counts"])
+    for row in plain:
         pfp = row.get("plan_fingerprint")
         if pfp:
             rows_by_plan[pfp] += 1
@@ -189,11 +227,25 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
                 "plan_fingerprint": pfp, "executed_at": None,
                 "kind": "consumed_without_actions"})
 
-    # FIFO pairing of started -> result by (plan, action) identity.
+    # FIFO pairing of started -> result by (plan, action) identity,
+    # seeded with the checkpoint's pending started rows so a
+    # result retained in the tail still pairs across the cut.
     pending = collections.defaultdict(collections.deque)
+    for ref in seed["pending_started"]:
+        pending[(ref.get("plan_fingerprint"),
+                 ref.get("fingerprint"))].append(
+                     dict(ref, _line=ref["line"]))
     legacy_results = 0
-    paired = 0
-    for row in rows:
+    for ref in seed["legacy_results"]:
+        ts = ref.get("executed_at")
+        if first_started_at is None or (
+                _is_number(ts) and float(ts) < first_started_at):
+            legacy_results += 1
+        else:
+            anomalies.append(dict(
+                ref, kind="result_without_started"))
+    paired = seed["paired_results"]
+    for row in plain:
         result = row.get("result")
         key = (row.get("plan_fingerprint"), row.get("fingerprint"))
         if result == "action_started":
@@ -214,7 +266,15 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
     for queue in pending.values():
         for row in queue:
             started_at = row.get("executed_at")
-            orphan = dict(_row_ref(row), argv=row.get("argv"))
+            if "line" in row:  # checkpoint pending ref
+                # Checkpoint pending ref: already a row ref.
+                orphan = {k: row.get(k) for k in (
+                    "line", "result", "action", "subject",
+                    "fingerprint", "plan_fingerprint",
+                    "executed_at")}
+                orphan["argv"] = row.get("argv")
+            else:
+                orphan = dict(_row_ref(row), argv=row.get("argv"))
             orphan["started_at"] = started_at
             orphan["age_s"] = round(now - float(started_at), 3) \
                 if _is_number(started_at) else None
@@ -227,24 +287,32 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
             orphans.append(orphan)
     orphans.sort(key=lambda item: item["line"])
 
+    report_counts = {
+        "rows": seed["pruned_rows"] + len(plain),
+        "blank_lines": blank_lines + seed["blank_lines"],
+        "corrupt_lines": len(corrupt),
+        "by_result": dict(sorted(counts.items())),
+        "plans_consumed": len(consumed),
+        "paired_results": paired,
+        "legacy_results": legacy_results,
+        "orphans": len(orphans),
+        "anomalies": len(anomalies)}
+    if has_checkpoint:
+        report_counts["pruned_rows"] = seed["pruned_rows"]
+        report_counts["expired_consumed_plans"] = \
+            seed["expired_consumed_plans"]
+        report_counts["expired_plans"] = seed["expired_plans"]
     report = {
         "schema": SCHEMA,
         "generated_at": now,
-        "counts": {"rows": len(rows), "blank_lines": blank_lines,
-                   "corrupt_lines": len(corrupt),
-                   "by_result": dict(sorted(counts.items())),
-                   "plans_consumed": len(consumed),
-                   "paired_results": paired,
-                   "legacy_results": legacy_results,
-                   "orphans": len(orphans),
-                   "anomalies": len(anomalies)},
+        "counts": report_counts,
         "corrupt": corrupt,
         "orphans": orphans,
         "anomalies": anomalies,
     }
 
     if plan is not None:
-        report["plan_check"] = _plan_check(rows, plan, orphans)
+        report["plan_check"] = _plan_check(plain, plan, orphans, seed)
     findings = bool(corrupt or orphans or anomalies) or (
         plan is not None and (
             report["plan_check"]["never_started"]
@@ -254,8 +322,13 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
     return report
 
 
-def _plan_check(rows, plan, orphans):
-    """Cross-check one minted plan against ledger rows for it."""
+def _plan_check(rows, plan, orphans, seed=None):
+    """Cross-check one minted plan against ledger rows for it.
+
+    With an M73 checkpoint ``seed``, pruned rows for the plan
+    merge from the checkpoint's retained references, so the
+    check stays exact inside the retention horizon.
+    """
     if not isinstance(plan, dict) or plan.get("schema") != planner.SCHEMA:
         raise ValueError("plan schema must be %r" % planner.SCHEMA)
     actions = plan.get("actions")
@@ -265,7 +338,11 @@ def _plan_check(rows, plan, orphans):
     orphan_lines = {orphan["line"] for orphan in orphans}
     # Multiset of this plan's ledger rows by action fingerprint.
     by_fingerprint = collections.defaultdict(list)
-    plan_consumed = False
+    plan_consumed = bool(seed and pfp in seed["consumed"])
+    if seed:
+        for ref in seed["pruned_plans"].get(pfp, []):
+            by_fingerprint[ref.get("fingerprint")].append(
+                dict(ref, _line=ref["line"]))
     for row in rows:
         if row.get("plan_fingerprint") != pfp:
             continue
@@ -273,6 +350,8 @@ def _plan_check(rows, plan, orphans):
             plan_consumed = True
         elif row.get("fingerprint"):
             by_fingerprint[row["fingerprint"]].append(row)
+    for plan_rows in by_fingerprint.values():
+        plan_rows.sort(key=lambda r: r["_line"])
 
     checked = []
     never_started = []
@@ -316,7 +395,6 @@ def _plan_check(rows, plan, orphans):
             "missing_consumption_marker": ran and not plan_consumed,
             "actions": checked, "never_started": never_started,
             "extra_actions": extra}
-
 
 def audit_ledger(ledger_path, now=None, cooldown_s=None, plan=None,
                  lock_timeout_seconds=None):

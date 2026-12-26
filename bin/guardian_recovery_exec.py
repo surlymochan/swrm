@@ -92,12 +92,36 @@ Hard guardrails:
   result row means "outcome uncertain; do not assume it ran or
   did not run".
 
+- Bounded ledger retention (M73): opt-in ``--ledger-max-entries N``
+  bounds the ledger to N physical lines. Inside the M64 lock,
+  before deciding and again after this plan's appends, an
+  oversized ledger is atomically compacted (temp + fsync +
+  replace) to one ``ledger_checkpoint`` row plus the newest
+  N-1 rows. The checkpoint carries the pruned prefix's exact
+  safety state -- consumed plan fingerprints (M63 anti-replay),
+  per-fingerprint latest ``executed_at`` (cooldown, including
+  M65 started rows) -- and the exact audit aggregate (counts,
+  pending started rows, anomalies, pruned plan row references),
+  so compaction changes no decision and no audit finding.
+  Consumed-plan identity expires only once it is provably
+  irrelevant: a plan consumed more than ``MAX_PLAN_AGE_S`` +
+  future-skew (86460s) ago would be rejected as stale under
+  every legal policy (its ``generated_at`` was at most 60s
+  ahead of consumption), so dropping it cannot enable a
+  replay; expiries are counted in the checkpoint, never
+  silent. Cooldown state never expires (``cooldown_s`` has
+  no policy cap). A corrupt ledger or malformed checkpoint
+  fails closed before anything executes and is never
+  destroyed by retention. Without the flag, behaviour and
+  outcome shape are exactly pre-M73.
+
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
 changes; this is a new standalone entry, like the planner.
 """
 
 import argparse
+import collections
 import contextlib
 try:
     import fcntl
@@ -111,6 +135,7 @@ import re
 import math
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -126,6 +151,22 @@ MAX_FUTURE_SKEW_S = 60
 DEFAULT_LOCK_TIMEOUT_S = 30.0
 MAX_LOCK_TIMEOUT_S = 3600.0
 LOCK_POLL_INTERVAL_S = 0.05
+# M73 ledger retention bounds: at least a checkpoint plus one
+# retained row; the cap keeps a typo from silently disabling
+# the bound the operator asked for (M72 history pattern).
+MIN_LEDGER_MAX_ENTRIES = 2
+MAX_LEDGER_MAX_ENTRIES = 1000000
+CHECKPOINT_RESULT = "ledger_checkpoint"
+# A consumed plan may be forgotten only after this horizon:
+# max_plan_age_s is capped at planner.MAX_PLAN_AGE_S and a
+# plan's generated_at may be at most MAX_FUTURE_SKEW_S ahead
+# of consumption, so past the horizon every replay is stale
+# under every legal policy (M62 + M63 proof in module doc).
+CONSUMED_RETENTION_HORIZON_S = planner.MAX_PLAN_AGE_S \
+    + MAX_FUTURE_SKEW_S
+_RESULT_RESULTS = ("executed", "failed", "timeout")
+_KNOWN_RESULTS = _RESULT_RESULTS + (
+    "rejected", "plan_consumed", "action_started")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _ALLOWED_PLACEHOLDERS = ("subject", "work_item")
 
@@ -319,15 +360,434 @@ def _ledger_state(ledger_path):
     Every row carrying a fingerprint and ``executed_at`` counts
     toward cooldown, including M65 ``action_started`` rows: an
     action whose executor crashed mid-hook is still cooling down.
+    An M73 ``ledger_checkpoint`` row contributes its pruned
+    prefix's consumed set and cooldown map exactly; a malformed
+    checkpoint fails closed the same way.
     """
     latest = {}
     consumed = set()
+    entries, _blank = _read_ledger_entries(ledger_path)
+    for entry in entries:
+        if entry.get("result") == CHECKPOINT_RESULT:
+            seed = _checkpoint_seed(entry)
+            consumed.update(seed["consumed"])
+            for fingerprint, ts in seed["latest"].items():
+                if fingerprint not in latest \
+                        or ts > latest[fingerprint]:
+                    latest[fingerprint] = ts
+            continue
+        if entry.get("result") == "plan_consumed" \
+                and entry.get("plan_fingerprint"):
+            consumed.add(entry["plan_fingerprint"])
+        fingerprint = entry.get("fingerprint")
+        ts = entry.get("executed_at")
+        if fingerprint and isinstance(ts, (int, float)) \
+                and not isinstance(ts, bool):
+            if fingerprint not in latest or ts > latest[fingerprint]:
+                latest[fingerprint] = float(ts)
+    return latest, consumed
+
+def _append_ledger_rows(ledger_path, rows):
+    parent = os.path.dirname(os.path.abspath(ledger_path))
+    os.makedirs(parent, exist_ok=True)
+    with open(ledger_path, "a", encoding="utf-8") as handle:
+        for record in rows:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+# ---------------------------------------------------------------------------
+# Bounded ledger retention (M73, #473): exact safety checkpoint
+# ---------------------------------------------------------------------------
+
+def validate_ledger_max_entries(value):
+    """Opt-in ledger bound (M73) or raise ValueError.
+
+    ``None`` (the default) means unbounded, exactly pre-M73. A
+    given value must be an integer in
+    [MIN_LEDGER_MAX_ENTRIES, MAX_LEDGER_MAX_ENTRIES]: anything
+    else is a config error (exit 2), never a silent clamp,
+    because clamping a retention bound either destroys ledger
+    history the operator meant to keep or keeps history they
+    meant to bound.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not MIN_LEDGER_MAX_ENTRIES <= value \
+            <= MAX_LEDGER_MAX_ENTRIES:
+        raise ValueError(
+            "--ledger-max-entries must be an integer between %d "
+            "and %d" % (MIN_LEDGER_MAX_ENTRIES,
+                        MAX_LEDGER_MAX_ENTRIES))
+    return value
+
+
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) \
+        and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _empty_seed():
+    return {"pruned_rows": 0, "blank_lines": 0, "by_result": {},
+            "consumed": {}, "latest": {}, "paired_results": 0,
+            "legacy_results": [], "pending_started": [],
+            "anomalies": [], "plan_row_counts": {},
+            "pruned_plans": {}, "first_started_at": None,
+            "last_executed_at": None,
+            "expired_consumed_plans": 0, "expired_plans": 0}
+
+
+def _row_ref(entry, line, with_argv=False):
+    ref = {"line": line, "result": entry.get("result"),
+           "action": entry.get("action"),
+           "subject": entry.get("subject"),
+           "fingerprint": entry.get("fingerprint"),
+           "plan_fingerprint": entry.get("plan_fingerprint"),
+           "executed_at": entry.get("executed_at")}
+    if with_argv:
+        ref["argv"] = entry.get("argv")
+    return ref
+
+
+def _checkpoint_seed(entry):
+    """Validated seed dict from a checkpoint row, or ValueError.
+
+    A malformed checkpoint is treated like a corrupt ledger
+    line: if the safety state cannot be read back whole,
+    "not consumed" cannot be proven, so execution fails
+    closed (M63/M73). The audit catches this and reports a
+    ``malformed_checkpoint`` anomaly instead of raising.
+    """
+    def bad(field):
+        raise ValueError(
+            "recovery ledger checkpoint field %r is malformed; "
+            "failing closed, nothing executes" % field)
+
+    def count(field):
+        value = entry.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 0:
+            bad(field)
+        return value
+
+    def count_map(field):
+        value = entry.get(field)
+        if not isinstance(value, dict) or any(
+                not isinstance(k, str) or isinstance(v, bool)
+                or not isinstance(v, int) or v < 0
+                for k, v in value.items()):
+            bad(field)
+        return dict(value)
+
+    def ref_list(field, with_argv=False):
+        value = entry.get(field)
+        if not isinstance(value, list):
+            bad(field)
+        refs = []
+        for ref in value:
+            if not isinstance(ref, dict) \
+                    or isinstance(ref.get("line"), bool) \
+                    or not isinstance(ref.get("line"), int):
+                bad(field)
+            refs.append(dict(ref))
+        return refs
+
+    seed = _empty_seed()
+    seed["pruned_rows"] = count("pruned_rows")
+    seed["blank_lines"] = count("blank_lines")
+    seed["by_result"] = count_map("by_result")
+    seed["plan_row_counts"] = count_map("plan_row_counts")
+    seed["paired_results"] = count("paired_results")
+    seed["expired_consumed_plans"] = count("expired_consumed_plans")
+    seed["expired_plans"] = count("expired_plans")
+    consumed = entry.get("consumed")
+    if not isinstance(consumed, dict):
+        bad("consumed")
+    for pfp, info in consumed.items():
+        if not isinstance(pfp, str) or not isinstance(info, dict) \
+                or isinstance(info.get("line"), bool) \
+                or not isinstance(info.get("line"), int) \
+                or not (info.get("consumed_at") is None
+                        or _is_finite_number(info.get("consumed_at"))):
+            bad("consumed")
+        seed["consumed"][pfp] = {
+            "line": info["line"],
+            "consumed_at": info.get("consumed_at")}
+    latest = entry.get("latest_executed_at")
+    if not isinstance(latest, dict) or any(
+            not isinstance(k, str) or not _is_finite_number(v)
+            for k, v in latest.items()):
+        bad("latest_executed_at")
+    seed["latest"] = {k: float(v) for k, v in latest.items()}
+    seed["legacy_results"] = ref_list("legacy_results")
+    seed["pending_started"] = ref_list("pending_started", True)
+    anomalies = entry.get("anomalies")
+    if not isinstance(anomalies, list) or any(
+            not isinstance(item, dict) for item in anomalies):
+        bad("anomalies")
+    seed["anomalies"] = [dict(item) for item in anomalies]
+    pruned_plans = entry.get("pruned_plans")
+    if not isinstance(pruned_plans, dict):
+        bad("pruned_plans")
+    for pfp, refs in pruned_plans.items():
+        if not isinstance(pfp, str) or not isinstance(refs, list) \
+                or any(not isinstance(ref, dict)
+                       or isinstance(ref.get("line"), bool)
+                       or not isinstance(ref.get("line"), int)
+                       for ref in refs):
+            bad("pruned_plans")
+        seed["pruned_plans"][pfp] = [dict(ref) for ref in refs]
+    for field in ("first_started_at", "last_executed_at"):
+        value = entry.get(field)
+        if value is not None and not _is_finite_number(value):
+            bad(field)
+        seed[field] = float(value) if value is not None else None
+    return seed
+
+
+def _merge_seeds(seeds):
+    """Merge checkpoint seeds in ledger order into one seed."""
+    merged = _empty_seed()
+    for seed in seeds:
+        merged["pruned_rows"] += seed["pruned_rows"]
+        merged["blank_lines"] += seed["blank_lines"]
+        for key, value in seed["by_result"].items():
+            merged["by_result"][key] = \
+                merged["by_result"].get(key, 0) + value
+        for key, value in seed["plan_row_counts"].items():
+            merged["plan_row_counts"][key] = \
+                merged["plan_row_counts"].get(key, 0) + value
+        for pfp, info in seed["consumed"].items():
+            if pfp not in merged["consumed"]:
+                merged["consumed"][pfp] = dict(info)
+        for fp, ts in seed["latest"].items():
+            if fp not in merged["latest"] \
+                    or ts > merged["latest"][fp]:
+                merged["latest"][fp] = ts
+        merged["paired_results"] += seed["paired_results"]
+        merged["legacy_results"].extend(seed["legacy_results"])
+        merged["pending_started"].extend(seed["pending_started"])
+        merged["anomalies"].extend(seed["anomalies"])
+        for pfp, refs in seed["pruned_plans"].items():
+            merged["pruned_plans"].setdefault(pfp, []).extend(refs)
+        if seed["first_started_at"] is not None and (
+                merged["first_started_at"] is None
+                or seed["first_started_at"]
+                < merged["first_started_at"]):
+            merged["first_started_at"] = seed["first_started_at"]
+        if seed["last_executed_at"] is not None:
+            merged["last_executed_at"] = seed["last_executed_at"]
+        merged["expired_consumed_plans"] += \
+            seed["expired_consumed_plans"]
+        merged["expired_plans"] += seed["expired_plans"]
+    merged["pending_started"].sort(key=lambda ref: ref["line"])
+    return merged
+
+
+def _seed_from_prefix(entries, blank_lines, now):
+    """Exact seed for a pruned prefix (M73).
+
+    ``entries`` are parsed rows in ledger order carrying
+    logical ``_line`` numbers; existing checkpoint rows merge
+    their seeds, plain rows are folded in with the audit's
+    own classification rules (field shape, duplicate
+    consumption, FIFO started/result pairing, legacy
+    results), so the audit report over checkpoint + tail
+    reproduces the unpruned report. Plan identity older
+    than the safety horizon expires here (counted, never
+    silent); pending started rows, anomalies and cooldown
+    state never expire.
+    """
+    seeds = []
+    plain = []
+    for entry in entries:
+        if entry.get("result") == CHECKPOINT_RESULT:
+            seeds.append(_checkpoint_seed(entry))
+        else:
+            plain.append(entry)
+    seed = _merge_seeds(seeds)
+    seed["blank_lines"] += blank_lines
+    seed["pruned_rows"] += len(plain)
+
+    first_started = seed["first_started_at"]
+    for entry in plain:
+        if entry.get("result") == "action_started" \
+                and _is_finite_number(entry.get("executed_at")):
+            ts = float(entry["executed_at"])
+            if first_started is None or ts < first_started:
+                first_started = ts
+    seed["first_started_at"] = first_started
+
+    # Legacy results from an earlier checkpoint are
+    # reclassified against the overall first started row: a
+    # started row pruned later but timestamped earlier
+    # (regression) can turn a legacy result into an anomaly.
+    legacy = []
+    for ref in seed["legacy_results"]:
+        ts = ref.get("executed_at")
+        if first_started is None or (_is_finite_number(ts)
+                                     and float(ts) < first_started):
+            legacy.append(ref)
+        else:
+            seed["anomalies"].append(
+                dict(ref, kind="result_without_started"))
+    seed["legacy_results"] = legacy
+
+    pending = collections.defaultdict(collections.deque)
+    for ref in seed["pending_started"]:
+        pending[(ref.get("plan_fingerprint"),
+                 ref.get("fingerprint"))].append(ref)
+    previous_ts = seed["last_executed_at"]
+    for entry in plain:
+        line = entry["_line"]
+        result = entry.get("result")
+        key = result if isinstance(result, str) else "<missing>"
+        seed["by_result"][key] = seed["by_result"].get(key, 0) + 1
+        pfp = entry.get("plan_fingerprint")
+        if pfp:
+            seed["plan_row_counts"][pfp] = \
+                seed["plan_row_counts"].get(pfp, 0) + 1
+            if entry.get("fingerprint"):
+                seed["pruned_plans"].setdefault(pfp, []).append(
+                    _row_ref(entry, line))
+        ts = entry.get("executed_at")
+        if result not in _KNOWN_RESULTS:
+            seed["anomalies"].append(
+                dict(_row_ref(entry, line), kind="unknown_result"))
+        if not _is_finite_number(ts):
+            seed["anomalies"].append(dict(
+                _row_ref(entry, line),
+                kind="missing_executed_at"))
+        else:
+            if previous_ts is not None and float(ts) < previous_ts:
+                seed["anomalies"].append(dict(
+                    _row_ref(entry, line),
+                    kind="timestamp_regression",
+                    previous_executed_at=previous_ts))
+            previous_ts = float(ts)
+        if result in ("action_started",) + _RESULT_RESULTS \
+                + ("rejected",):
+            if not entry.get("fingerprint") \
+                    or not entry.get("subject") \
+                    or not entry.get("action"):
+                seed["anomalies"].append(dict(
+                    _row_ref(entry, line),
+                    kind="missing_action_fields"))
+        if result == "plan_consumed":
+            if not pfp:
+                seed["anomalies"].append(dict(
+                    _row_ref(entry, line),
+                    kind="missing_plan_fingerprint"))
+            elif pfp in seed["consumed"]:
+                seed["anomalies"].append(dict(
+                    _row_ref(entry, line),
+                    kind="duplicate_plan_consumed",
+                    first_line=seed["consumed"][pfp]["line"]))
+            else:
+                seed["consumed"][pfp] = {
+                    "line": line,
+                    "consumed_at": float(ts)
+                    if _is_finite_number(ts) else None}
+        fingerprint = entry.get("fingerprint")
+        if fingerprint and _is_finite_number(ts):
+            if fingerprint not in seed["latest"] \
+                    or float(ts) > seed["latest"][fingerprint]:
+                seed["latest"][fingerprint] = float(ts)
+        pair_key = (pfp, fingerprint)
+        if result == "action_started":
+            pending[pair_key].append(
+                _row_ref(entry, line, with_argv=True))
+        elif result in _RESULT_RESULTS:
+            if pending.get(pair_key):
+                pending[pair_key].popleft()
+                seed["paired_results"] += 1
+            elif first_started is None or (
+                    _is_finite_number(ts)
+                    and float(ts) < first_started):
+                seed["legacy_results"].append(_row_ref(entry, line))
+            else:
+                seed["anomalies"].append(dict(
+                    _row_ref(entry, line),
+                    kind="result_without_started"))
+    seed["last_executed_at"] = previous_ts
+    seed["pending_started"] = sorted(
+        (ref for queue in pending.values() for ref in queue),
+        key=lambda ref: ref["line"])
+
+    # Safety-horizon expiry of plan identity (see module
+    # doc): only when the newest evidence for the plan is
+    # older than the horizon and no orphan is pending.
+    pending_plans = {ref.get("plan_fingerprint")
+                     for ref in seed["pending_started"]}
+    for pfp in sorted(set(seed["consumed"])
+                      | set(seed["pruned_plans"])):
+        if pfp in pending_plans:
+            continue
+        stamps = []
+        info = seed["consumed"].get(pfp)
+        if info is not None:
+            if info["consumed_at"] is None:
+                continue  # no proof; never expire
+            stamps.append(info["consumed_at"])
+        refs = seed["pruned_plans"].get(pfp, [])
+        if any(not _is_finite_number(ref.get("executed_at"))
+               for ref in refs):
+            continue
+        stamps.extend(float(ref["executed_at"]) for ref in refs)
+        if not stamps or now - max(stamps) \
+                <= CONSUMED_RETENTION_HORIZON_S:
+            continue
+        if seed["consumed"].pop(pfp, None) is not None:
+            seed["expired_consumed_plans"] += 1
+        if seed["pruned_plans"].pop(pfp, None) is not None:
+            seed["expired_plans"] += 1
+        seed["plan_row_counts"].pop(pfp, None)
+    return seed
+
+
+def _checkpoint_row(seed, now):
+    return {
+        "schema": LEDGER_SCHEMA, "result": CHECKPOINT_RESULT,
+        "action": None, "fingerprint": None,
+        "plan_fingerprint": None, "subject": None,
+        "work_item": None, "executed_at": None,
+        "compacted_at": now,
+        "pruned_rows": seed["pruned_rows"],
+        "blank_lines": seed["blank_lines"],
+        "by_result": seed["by_result"],
+        "consumed": seed["consumed"],
+        "latest_executed_at": seed["latest"],
+        "paired_results": seed["paired_results"],
+        "legacy_results": seed["legacy_results"],
+        "pending_started": seed["pending_started"],
+        "anomalies": seed["anomalies"],
+        "plan_row_counts": seed["plan_row_counts"],
+        "pruned_plans": seed["pruned_plans"],
+        "first_started_at": seed["first_started_at"],
+        "last_executed_at": seed["last_executed_at"],
+        "expired_consumed_plans": seed["expired_consumed_plans"],
+        "expired_plans": seed["expired_plans"],
+        "reason": "bounded retention checkpoint (M73): exact "
+                  "safety state and audit aggregate of the "
+                  "pruned prefix"}
+
+
+def _read_ledger_entries(ledger_path):
+    """(entries, blank_lines); strict, corrupt fails closed.
+
+    Entries carry physical ``_line`` numbers. A missing file
+    is an empty ledger.
+    """
+    entries = []
+    blank = 0
     if not ledger_path or not os.path.exists(ledger_path):
-        return latest, consumed
+        return entries, blank
     with open(ledger_path, encoding="utf-8") as handle:
         for lineno, line in enumerate(handle, 1):
             line = line.strip()
             if not line:
+                blank += 1
                 continue
             try:
                 entry = json.loads(line)
@@ -341,26 +801,106 @@ def _ledger_state(ledger_path):
                     "recovery ledger %s line %d is corrupt (not a "
                     "JSON object); failing closed, nothing executes"
                     % (ledger_path, lineno))
-            if entry.get("result") == "plan_consumed" \
-                    and entry.get("plan_fingerprint"):
-                consumed.add(entry["plan_fingerprint"])
-            fingerprint = entry.get("fingerprint")
-            ts = entry.get("executed_at")
-            if fingerprint and isinstance(ts, (int, float)) \
-                    and not isinstance(ts, bool):
-                if fingerprint not in latest or ts > latest[fingerprint]:
-                    latest[fingerprint] = float(ts)
-    return latest, consumed
+            entry = dict(entry)
+            entry["_line"] = lineno
+            entries.append(entry)
+    return entries, blank
 
 
-def _append_ledger_rows(ledger_path, rows):
-    parent = os.path.dirname(os.path.abspath(ledger_path))
-    os.makedirs(parent, exist_ok=True)
-    with open(ledger_path, "a", encoding="utf-8") as handle:
-        for record in rows:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+def _logical_lines(entries):
+    """Assign logical ``_line`` numbers in place (M73).
+
+    A checkpoint row represents ``pruned_rows`` logical rows
+    and is not itself counted; plain rows after it continue
+    the numbering the unpruned ledger had, so audit line
+    references stay stable across compaction.
+    """
+    counter = 0
+    for entry in entries:
+        if entry.get("result") == CHECKPOINT_RESULT:
+            counter += _checkpoint_seed(entry)["pruned_rows"]
+            entry["_line"] = counter
+        else:
+            counter += 1
+            entry["_line"] = counter
+    return counter
+
+
+def compact_ledger(ledger_path, max_entries, now=None):
+    """Bound the ledger to ``max_entries`` physical lines.
+
+    Caller must hold the M64 ledger lock. Returns an info
+    dict; a ledger already within bound (or missing) is
+    untouched. Corrupt input raises before anything is
+    written, so a damaged ledger is never destroyed by
+    retention. The rewrite is temp + fsync + os.replace in
+    the same directory, so a crash leaves the old or the
+    new ledger, never a half file.
+    """
+    validate_ledger_max_entries(max_entries)
+    if now is None:
+        now = time.time()
+    entries, blank = _read_ledger_entries(ledger_path)
+    physical_before = len(entries) + blank
+    info = {"max_entries": max_entries,
+            "physical_before": physical_before,
+            "physical_after": physical_before,
+            "pruned_rows": 0, "compacted": False,
+            "expired_consumed_plans": 0, "expired_plans": 0}
+    for entry in entries:
+        if entry.get("result") == CHECKPOINT_RESULT:
+            seed = _checkpoint_seed(entry)
+            info["pruned_rows"] += seed["pruned_rows"]
+            info["expired_consumed_plans"] += \
+                seed["expired_consumed_plans"]
+            info["expired_plans"] += seed["expired_plans"]
+    if physical_before <= max_entries:
+        return info
+    _logical_lines(entries)
+    keep = max_entries - 1
+    prefix, tail = entries[:-keep], entries[-keep:]
+    # Blank lines are dropped by the rewrite; their logical
+    # count is preserved in the checkpoint.
+    seed = _seed_from_prefix(prefix, blank, now)
+    checkpoint = _checkpoint_row(seed, now)
+    directory = os.path.dirname(os.path.abspath(ledger_path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=directory, prefix=".guardian-recovery-",
+        suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(checkpoint, sort_keys=True)
+                         + "\n")
+            for entry in tail:
+                row = {k: v for k, v in entry.items()
+                       if k != "_line"}
+                handle.write(json.dumps(row, sort_keys=True)
+                             + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, ledger_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:  # make the rename itself durable where supported
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+    info.update({
+        "physical_after": 1 + len(tail),
+        "pruned_rows": seed["pruned_rows"],
+        "compacted": True,
+        "expired_consumed_plans": seed["expired_consumed_plans"],
+        "expired_plans": seed["expired_plans"]})
+    return info
 
 
 def _plan_freshness_rejection(plan, bounds, now):
@@ -401,7 +941,8 @@ def _tail(text):
 
 
 def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
-                 now=None, lock_timeout_seconds=None):
+                 now=None, lock_timeout_seconds=None,
+                 ledger_max_entries=None):
     """Execute a bounded recovery plan. Returns a result dict.
 
     ``policy=None`` executes nothing. Malformed plan/policy raises
@@ -411,9 +952,29 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
     ``lock_timeout_seconds`` bounds the ledger-lock wait (default
     DEFAULT_LOCK_TIMEOUT_S); illegal values raise ``ValueError``
     and a lock timeout raises ``LedgerLockTimeout`` with nothing
-    executed.
+    executed. ``ledger_max_entries`` (M73) opts into bounded
+    ledger retention; it requires a policy and a ledger and is
+    refused on ``dry_run`` (which writes no ledger), all as
+    ``ValueError`` config errors. The outcome gains a
+    ``ledger_retention`` summary only when retention is on.
     """
     lock_timeout = validate_lock_timeout(lock_timeout_seconds)
+    ledger_max_entries = validate_ledger_max_entries(
+        ledger_max_entries)
+    if ledger_max_entries is not None:
+        if policy is None:
+            raise ValueError(
+                "--ledger-max-entries requires a policy: without "
+                "one the executor runs nothing and never touches "
+                "the ledger")
+        if dry_run:
+            raise ValueError(
+                "--ledger-max-entries cannot combine with "
+                "--dry-run: dry-run writes no ledger rows")
+        if not ledger_path:
+            raise ValueError(
+                "--ledger-max-entries requires a recovery ledger "
+                "path (--ledger)")
     if now is None:
         now = time.time()
     if not isinstance(plan, dict) or plan.get("schema") != planner.SCHEMA:
@@ -541,11 +1102,20 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                 queue.append((record, hook, argv))
         return results, queue
 
+    retention_start = None
     if ledger_path:
         # Critical section 1 (M64): snapshot + decision + write-ahead
         # consumption marker under the sidecar lock; released before
         # any hook runs so a concurrent executor is refused at once.
         with ledger_lock(ledger_path, lock_timeout):
+            if ledger_max_entries is not None:
+                # M73: bound a stock oversized ledger before
+                # deciding, under the same lock, so the
+                # decision snapshot reads the checkpointed
+                # state. Corrupt stock raises here: fail
+                # closed, zero hooks, file untouched.
+                retention_start = compact_ledger(
+                    ledger_path, ledger_max_entries, now=now)
             results, queue = decide()
             if not dry_run:
                 # Write-ahead (M63): the plan is consumed from the
@@ -651,6 +1221,32 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                 % (error, record["action"], record["subject"])) \
                 from error
 
+    retention = None
+    if ledger_max_entries is not None:
+        # M73: this plan's own appends may have pushed the
+        # ledger back over the bound; compact again under the
+        # lock so the physical bound holds when execution
+        # returns. Failure is loud: hooks already ran and
+        # consumption is recorded, but retention did not land.
+        try:
+            with ledger_lock(ledger_path, lock_timeout):
+                retention_end = compact_ledger(
+                    ledger_path, ledger_max_entries, now=now)
+        except (LedgerLockTimeout, OSError, ValueError) as error:
+            raise LedgerLockTimeout(
+                "%s; hooks already ran and plan consumption is "
+                "recorded, but bounded ledger retention "
+                "compaction failed" % (error,)) from error
+        retention = {
+            "max_entries": ledger_max_entries,
+            "physical_before": retention_start["physical_before"],
+            "physical_after": retention_end["physical_after"],
+            "pruned_rows": retention_end["pruned_rows"],
+            "compacted": bool(retention_start["compacted"]
+                              or retention_end["compacted"]),
+            "expired_consumed_plans":
+                retention_end["expired_consumed_plans"],
+            "expired_plans": retention_end["expired_plans"]}
     counts = {"planned": len(actions),
               "executed": sum(1 for r in results
                               if r["result"] == "executed"),
@@ -660,10 +1256,15 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                               if r["result"] == "rejected"),
               "would_execute": sum(1 for r in results
                                    if r["result"] == "would_execute")}
-    return {"schema": SCHEMA, "generated_at": now, "dry_run": dry_run,
-            "plan_fingerprint": pfp,
-            "policy": bounds, "ledger": None if dry_run else ledger_path,
-            "results": results, "counts": counts}
+    outcome = {"schema": SCHEMA, "generated_at": now,
+               "dry_run": dry_run,
+               "plan_fingerprint": pfp,
+               "policy": bounds,
+               "ledger": None if dry_run else ledger_path,
+               "results": results, "counts": counts}
+    if retention is not None:
+        outcome["ledger_retention"] = retention
+    return outcome
 
 
 def _load_json(path):
@@ -689,6 +1290,12 @@ def main(argv=None):
     parser.add_argument("--now", type=float,
                         help="epoch seconds override (testing)")
     parser.add_argument(
+        "--ledger-max-entries", type=int,
+        help="opt-in bounded ledger retention (M73): compact "
+             "the ledger to at most N physical lines via an "
+             "exact safety checkpoint; requires --policy and "
+             "--ledger, refused with --dry-run")
+    parser.add_argument(
         "--lock-timeout-seconds", type=float,
         default=DEFAULT_LOCK_TIMEOUT_S,
         help="bounded wait for the <ledger>.lock cross-process "
@@ -703,7 +1310,8 @@ def main(argv=None):
         outcome = execute_plan(
             plan, policy=policy, ledger_path=args.ledger,
             dry_run=args.dry_run, now=args.now,
-            lock_timeout_seconds=args.lock_timeout_seconds)
+            lock_timeout_seconds=args.lock_timeout_seconds,
+            ledger_max_entries=args.ledger_max_entries)
     except (OSError, ValueError) as error:
         print(json.dumps({"schema": SCHEMA, "error": str(error)},
                          sort_keys=True))
