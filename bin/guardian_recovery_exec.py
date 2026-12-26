@@ -114,6 +114,28 @@ Hard guardrails:
   fails closed before anything executes and is never
   destroyed by retention. Without the flag, behaviour and
   outcome shape are exactly pre-M73.
+- Checkpoint state horizon (M74): M73 bounds physical lines,
+  but the checkpoint row itself grew monotonically -- the
+  cooldown map, pending orphans, anomalies, legacy refs and
+  per-row pruned-plan refs never expired. Opt-in
+  ``--ledger-state-horizon-seconds H`` (only with
+  ``--ledger-max-entries``) expires that state once it is
+  provably decision-irrelevant: the policy ``cooldown_s``
+  must be <= H (else config error, exit 2, nothing runs),
+  and a cooldown entry older than H can never trigger the
+  ``now - last < cooldown_s`` rejection under any such
+  policy, so dropping it changes no decision. Orphan /
+  anomaly / legacy / pruned-plan detail older than H expires
+  the same way; every expiry is counted in the checkpoint
+  and surfaced by the audit, never silent, and state with
+  no finite timestamp never expires. The checkpoint records
+  ``cooldown_horizon_s``; any later run (including
+  ``--dry-run`` and runs without the flag) whose policy
+  cooldown exceeds the recorded horizon fails closed,
+  because expired cooldown state cannot prove "not
+  cooling". Consumed-plan anti-replay expiry is unchanged
+  (M73 horizon). Without the flag, cooldown state still
+  never expires and behaviour is exactly M73.
 
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
@@ -156,6 +178,11 @@ LOCK_POLL_INTERVAL_S = 0.05
 # the bound the operator asked for (M72 history pattern).
 MIN_LEDGER_MAX_ENTRIES = 2
 MAX_LEDGER_MAX_ENTRIES = 1000000
+# M74 state-horizon bounds: at least a second of retained
+# state; the cap (one year) keeps a typo from silently
+# disabling the expiry the operator asked for.
+MIN_STATE_HORIZON_S = 1
+MAX_STATE_HORIZON_S = 31536000
 CHECKPOINT_RESULT = "ledger_checkpoint"
 # A consumed plan may be forgotten only after this horizon:
 # max_plan_age_s is capped at planner.MAX_PLAN_AGE_S and a
@@ -350,7 +377,7 @@ def plan_fingerprint(plan):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-def _ledger_state(ledger_path):
+def _ledger_state(ledger_path, cooldown_s=None):
     """(action fingerprint -> latest executed_at, consumed plan fps).
 
     A corrupt line (non-JSON or non-object) raises ``ValueError``:
@@ -370,6 +397,15 @@ def _ledger_state(ledger_path):
     for entry in entries:
         if entry.get("result") == CHECKPOINT_RESULT:
             seed = _checkpoint_seed(entry)
+            horizon = seed["cooldown_horizon_s"]
+            if horizon is not None and cooldown_s is not None \
+                    and cooldown_s > horizon:
+                raise ValueError(
+                    "recovery ledger checkpoint expired cooldown "
+                    "state beyond a %gs horizon (M74) but policy "
+                    "cooldown_s is %gs; expired state cannot prove "
+                    "an action is not cooling, failing closed, "
+                    "nothing executes" % (horizon, cooldown_s))
             consumed.update(seed["consumed"])
             for fingerprint, ts in seed["latest"].items():
                 if fingerprint not in latest \
@@ -423,6 +459,29 @@ def validate_ledger_max_entries(value):
     return value
 
 
+def validate_ledger_state_horizon(value):
+    """Opt-in checkpoint state horizon seconds (M74).
+
+    ``None`` (the default) means state never expires, exactly
+    M73. A given value must be an integer in
+    [MIN_STATE_HORIZON_S, MAX_STATE_HORIZON_S]: anything else
+    is a config error (exit 2), never a silent clamp, because
+    clamping a horizon either expires safety state earlier
+    than the operator proved safe or keeps state they meant
+    to bound.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not MIN_STATE_HORIZON_S <= value \
+            <= MAX_STATE_HORIZON_S:
+        raise ValueError(
+            "--ledger-state-horizon-seconds must be an integer "
+            "between %d and %d" % (MIN_STATE_HORIZON_S,
+                                   MAX_STATE_HORIZON_S))
+    return value
+
+
 def _is_finite_number(value):
     return isinstance(value, (int, float)) \
         and not isinstance(value, bool) and math.isfinite(value)
@@ -435,7 +494,12 @@ def _empty_seed():
             "anomalies": [], "plan_row_counts": {},
             "pruned_plans": {}, "first_started_at": None,
             "last_executed_at": None,
-            "expired_consumed_plans": 0, "expired_plans": 0}
+            "expired_consumed_plans": 0, "expired_plans": 0,
+            "cooldown_horizon_s": None,
+            "expired_cooldown_fingerprints": 0,
+            "expired_orphans": 0, "expired_anomalies": 0,
+            "expired_legacy_results": 0, "expired_plan_refs": 0,
+            "expired_plan_ref_counts": {}}
 
 
 def _row_ref(entry, line, with_argv=False):
@@ -501,6 +565,24 @@ def _checkpoint_seed(entry):
     seed["paired_results"] = count("paired_results")
     seed["expired_consumed_plans"] = count("expired_consumed_plans")
     seed["expired_plans"] = count("expired_plans")
+    # M74 fields are optional: an M73 checkpoint has none and
+    # reads exactly as before. Present-but-malformed fails
+    # closed like every other checkpoint field.
+    for field in ("expired_cooldown_fingerprints",
+                  "expired_orphans", "expired_anomalies",
+                  "expired_legacy_results", "expired_plan_refs"):
+        if field in entry:
+            seed[field] = count(field)
+    if "expired_plan_ref_counts" in entry:
+        seed["expired_plan_ref_counts"] = \
+            count_map("expired_plan_ref_counts")
+    if "cooldown_horizon_s" in entry:
+        horizon = entry.get("cooldown_horizon_s")
+        if horizon is not None and (
+                not _is_finite_number(horizon) or horizon <= 0):
+            bad("cooldown_horizon_s")
+        seed["cooldown_horizon_s"] = \
+            float(horizon) if horizon is not None else None
     consumed = entry.get("consumed")
     if not isinstance(consumed, dict):
         bad("consumed")
@@ -581,11 +663,28 @@ def _merge_seeds(seeds):
         merged["expired_consumed_plans"] += \
             seed["expired_consumed_plans"]
         merged["expired_plans"] += seed["expired_plans"]
+        for field in ("expired_cooldown_fingerprints",
+                      "expired_orphans", "expired_anomalies",
+                      "expired_legacy_results",
+                      "expired_plan_refs"):
+            merged[field] += seed[field]
+        for key, value in \
+                seed["expired_plan_ref_counts"].items():
+            merged["expired_plan_ref_counts"][key] = \
+                merged["expired_plan_ref_counts"].get(key, 0) \
+                + value
+        if seed["cooldown_horizon_s"] is not None and (
+                merged["cooldown_horizon_s"] is None
+                or seed["cooldown_horizon_s"]
+                < merged["cooldown_horizon_s"]):
+            merged["cooldown_horizon_s"] = \
+                seed["cooldown_horizon_s"]
     merged["pending_started"].sort(key=lambda ref: ref["line"])
     return merged
 
 
-def _seed_from_prefix(entries, blank_lines, now):
+def _seed_from_prefix(entries, blank_lines, now,
+                      state_horizon_s=None):
     """Exact seed for a pruned prefix (M73).
 
     ``entries`` are parsed rows in ledger order carrying
@@ -715,6 +814,66 @@ def _seed_from_prefix(entries, blank_lines, now):
         (ref for queue in pending.values() for ref in queue),
         key=lambda ref: ref["line"])
 
+    # State-horizon expiry (M74): only with an explicit
+    # horizon, which the caller has already proven >= the
+    # policy cooldown, so an expired cooldown entry could
+    # not have rejected anything. Detail state (orphans,
+    # anomalies, legacy refs, pruned-plan refs) expires on
+    # the same horizon; every drop is counted. State with
+    # no finite timestamp has no proof of age and never
+    # expires.
+    if state_horizon_s is not None:
+        if seed["cooldown_horizon_s"] is None or \
+                state_horizon_s < seed["cooldown_horizon_s"]:
+            seed["cooldown_horizon_s"] = float(state_horizon_s)
+
+        def _expired(ts):
+            return _is_finite_number(ts) and \
+                now - float(ts) > state_horizon_s
+
+        kept_latest = {}
+        for fp, ts in seed["latest"].items():
+            if _expired(ts):
+                seed["expired_cooldown_fingerprints"] += 1
+            else:
+                kept_latest[fp] = ts
+        seed["latest"] = kept_latest
+        kept_pending = []
+        for ref in seed["pending_started"]:
+            if _expired(ref.get("executed_at")):
+                seed["expired_orphans"] += 1
+            else:
+                kept_pending.append(ref)
+        seed["pending_started"] = kept_pending
+        kept_anomalies = []
+        for item in seed["anomalies"]:
+            if _expired(item.get("executed_at")):
+                seed["expired_anomalies"] += 1
+            else:
+                kept_anomalies.append(item)
+        seed["anomalies"] = kept_anomalies
+        kept_legacy = []
+        for ref in seed["legacy_results"]:
+            if _expired(ref.get("executed_at")):
+                seed["expired_legacy_results"] += 1
+            else:
+                kept_legacy.append(ref)
+        seed["legacy_results"] = kept_legacy
+        for pfp in list(seed["pruned_plans"]):
+            kept_refs = []
+            for ref in seed["pruned_plans"][pfp]:
+                if _expired(ref.get("executed_at")):
+                    seed["expired_plan_refs"] += 1
+                    seed["expired_plan_ref_counts"][pfp] = \
+                        seed["expired_plan_ref_counts"].get(
+                            pfp, 0) + 1
+                else:
+                    kept_refs.append(ref)
+            if kept_refs:
+                seed["pruned_plans"][pfp] = kept_refs
+            else:
+                del seed["pruned_plans"][pfp]
+
     # Safety-horizon expiry of plan identity (see module
     # doc): only when the newest evidence for the plan is
     # older than the horizon and no orphan is pending.
@@ -743,11 +902,12 @@ def _seed_from_prefix(entries, blank_lines, now):
         if seed["pruned_plans"].pop(pfp, None) is not None:
             seed["expired_plans"] += 1
         seed["plan_row_counts"].pop(pfp, None)
+        seed["expired_plan_ref_counts"].pop(pfp, None)
     return seed
 
 
 def _checkpoint_row(seed, now):
-    return {
+    row = {
         "schema": LEDGER_SCHEMA, "result": CHECKPOINT_RESULT,
         "action": None, "fingerprint": None,
         "plan_fingerprint": None, "subject": None,
@@ -771,6 +931,25 @@ def _checkpoint_row(seed, now):
         "reason": "bounded retention checkpoint (M73): exact "
                   "safety state and audit aggregate of the "
                   "pruned prefix"}
+    # M74 fields ride along only once a horizon has applied,
+    # so a horizon-free checkpoint is byte-shaped as M73.
+    if seed["cooldown_horizon_s"] is not None or \
+            seed["expired_cooldown_fingerprints"] or \
+            seed["expired_orphans"] or seed["expired_anomalies"] \
+            or seed["expired_legacy_results"] or \
+            seed["expired_plan_refs"]:
+        row.update({
+            "cooldown_horizon_s": seed["cooldown_horizon_s"],
+            "expired_cooldown_fingerprints":
+                seed["expired_cooldown_fingerprints"],
+            "expired_orphans": seed["expired_orphans"],
+            "expired_anomalies": seed["expired_anomalies"],
+            "expired_legacy_results":
+                seed["expired_legacy_results"],
+            "expired_plan_refs": seed["expired_plan_refs"],
+            "expired_plan_ref_counts":
+                seed["expired_plan_ref_counts"]})
+    return row
 
 
 def _read_ledger_entries(ledger_path):
@@ -826,7 +1005,8 @@ def _logical_lines(entries):
     return counter
 
 
-def compact_ledger(ledger_path, max_entries, now=None):
+def compact_ledger(ledger_path, max_entries, now=None,
+                   state_horizon_s=None):
     """Bound the ledger to ``max_entries`` physical lines.
 
     Caller must hold the M64 ledger lock. Returns an info
@@ -838,6 +1018,8 @@ def compact_ledger(ledger_path, max_entries, now=None):
     new ledger, never a half file.
     """
     validate_ledger_max_entries(max_entries)
+    state_horizon_s = validate_ledger_state_horizon(
+        state_horizon_s)
     if now is None:
         now = time.time()
     entries, blank = _read_ledger_entries(ledger_path)
@@ -846,7 +1028,12 @@ def compact_ledger(ledger_path, max_entries, now=None):
             "physical_before": physical_before,
             "physical_after": physical_before,
             "pruned_rows": 0, "compacted": False,
-            "expired_consumed_plans": 0, "expired_plans": 0}
+            "expired_consumed_plans": 0, "expired_plans": 0,
+            "state_horizon_s": state_horizon_s,
+            "expired_cooldown_fingerprints": 0,
+            "expired_orphans": 0, "expired_anomalies": 0,
+            "expired_legacy_results": 0,
+            "expired_plan_refs": 0}
     for entry in entries:
         if entry.get("result") == CHECKPOINT_RESULT:
             seed = _checkpoint_seed(entry)
@@ -854,6 +1041,11 @@ def compact_ledger(ledger_path, max_entries, now=None):
             info["expired_consumed_plans"] += \
                 seed["expired_consumed_plans"]
             info["expired_plans"] += seed["expired_plans"]
+            for field in ("expired_cooldown_fingerprints",
+                          "expired_orphans", "expired_anomalies",
+                          "expired_legacy_results",
+                          "expired_plan_refs"):
+                info[field] += seed[field]
     if physical_before <= max_entries:
         return info
     _logical_lines(entries)
@@ -861,7 +1053,8 @@ def compact_ledger(ledger_path, max_entries, now=None):
     prefix, tail = entries[:-keep], entries[-keep:]
     # Blank lines are dropped by the rewrite; their logical
     # count is preserved in the checkpoint.
-    seed = _seed_from_prefix(prefix, blank, now)
+    seed = _seed_from_prefix(prefix, blank, now,
+                             state_horizon_s=state_horizon_s)
     checkpoint = _checkpoint_row(seed, now)
     directory = os.path.dirname(os.path.abspath(ledger_path))
     os.makedirs(directory, exist_ok=True)
@@ -899,7 +1092,13 @@ def compact_ledger(ledger_path, max_entries, now=None):
         "pruned_rows": seed["pruned_rows"],
         "compacted": True,
         "expired_consumed_plans": seed["expired_consumed_plans"],
-        "expired_plans": seed["expired_plans"]})
+        "expired_plans": seed["expired_plans"],
+        "expired_cooldown_fingerprints":
+            seed["expired_cooldown_fingerprints"],
+        "expired_orphans": seed["expired_orphans"],
+        "expired_anomalies": seed["expired_anomalies"],
+        "expired_legacy_results": seed["expired_legacy_results"],
+        "expired_plan_refs": seed["expired_plan_refs"]})
     return info
 
 
@@ -942,7 +1141,8 @@ def _tail(text):
 
 def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                  now=None, lock_timeout_seconds=None,
-                 ledger_max_entries=None):
+                 ledger_max_entries=None,
+                 ledger_state_horizon_seconds=None):
     """Execute a bounded recovery plan. Returns a result dict.
 
     ``policy=None`` executes nothing. Malformed plan/policy raises
@@ -961,6 +1161,15 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
     lock_timeout = validate_lock_timeout(lock_timeout_seconds)
     ledger_max_entries = validate_ledger_max_entries(
         ledger_max_entries)
+    ledger_state_horizon_seconds = \
+        validate_ledger_state_horizon(
+            ledger_state_horizon_seconds)
+    if ledger_state_horizon_seconds is not None and \
+            ledger_max_entries is None:
+        raise ValueError(
+            "--ledger-state-horizon-seconds requires "
+            "--ledger-max-entries: state expiry happens during "
+            "bounded-retention compaction")
     if ledger_max_entries is not None:
         if policy is None:
             raise ValueError(
@@ -995,6 +1204,16 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                 "note": "no policy configured; executor runs nothing "
                         "by default"}
     bounds = planner.merge_policy(policy)
+    if ledger_state_horizon_seconds is not None and \
+            bounds["cooldown_s"] > ledger_state_horizon_seconds:
+        raise ValueError(
+            "policy cooldown_s %g exceeds "
+            "--ledger-state-horizon-seconds %d: expiring "
+            "cooldown state inside the cooldown window would "
+            "silently weaken it; raise the horizon or lower "
+            "the cooldown (nothing executed, ledger untouched)"
+            % (bounds["cooldown_s"],
+               ledger_state_horizon_seconds))
     hooks = _validate_hooks(policy)
     if not dry_run and not ledger_path:
         raise ValueError(
@@ -1010,7 +1229,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         record in plan order; queue holds (record, hook, argv) for
         actions that will really run (empty on dry-run).
         """
-        prior, consumed = _ledger_state(ledger_path)
+        prior, consumed = _ledger_state(
+            ledger_path, cooldown_s=bounds["cooldown_s"])
         stale_reason = _plan_freshness_rejection(plan, bounds, now)
         replay_reason = None
         if actions and pfp in consumed:
@@ -1115,7 +1335,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                 # state. Corrupt stock raises here: fail
                 # closed, zero hooks, file untouched.
                 retention_start = compact_ledger(
-                    ledger_path, ledger_max_entries, now=now)
+                    ledger_path, ledger_max_entries, now=now,
+                    state_horizon_s=ledger_state_horizon_seconds)
             results, queue = decide()
             if not dry_run:
                 # Write-ahead (M63): the plan is consumed from the
@@ -1231,7 +1452,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         try:
             with ledger_lock(ledger_path, lock_timeout):
                 retention_end = compact_ledger(
-                    ledger_path, ledger_max_entries, now=now)
+                    ledger_path, ledger_max_entries, now=now,
+                    state_horizon_s=ledger_state_horizon_seconds)
         except (LedgerLockTimeout, OSError, ValueError) as error:
             raise LedgerLockTimeout(
                 "%s; hooks already ran and plan consumption is "
@@ -1247,6 +1469,19 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
             "expired_consumed_plans":
                 retention_end["expired_consumed_plans"],
             "expired_plans": retention_end["expired_plans"]}
+        if ledger_state_horizon_seconds is not None:
+            retention.update({
+                "state_horizon_s": ledger_state_horizon_seconds,
+                "expired_cooldown_fingerprints":
+                    retention_end["expired_cooldown_fingerprints"],
+                "expired_orphans":
+                    retention_end["expired_orphans"],
+                "expired_anomalies":
+                    retention_end["expired_anomalies"],
+                "expired_legacy_results":
+                    retention_end["expired_legacy_results"],
+                "expired_plan_refs":
+                    retention_end["expired_plan_refs"]})
     counts = {"planned": len(actions),
               "executed": sum(1 for r in results
                               if r["result"] == "executed"),
@@ -1296,6 +1531,13 @@ def main(argv=None):
              "exact safety checkpoint; requires --policy and "
              "--ledger, refused with --dry-run")
     parser.add_argument(
+        "--ledger-state-horizon-seconds", type=int,
+        help="opt-in checkpoint state horizon (M74): expire "
+             "cooldown/orphan/anomaly/legacy/pruned-plan state "
+             "older than H seconds during retention compaction; "
+             "requires --ledger-max-entries and policy "
+             "cooldown_s <= H")
+    parser.add_argument(
         "--lock-timeout-seconds", type=float,
         default=DEFAULT_LOCK_TIMEOUT_S,
         help="bounded wait for the <ledger>.lock cross-process "
@@ -1311,7 +1553,9 @@ def main(argv=None):
             plan, policy=policy, ledger_path=args.ledger,
             dry_run=args.dry_run, now=args.now,
             lock_timeout_seconds=args.lock_timeout_seconds,
-            ledger_max_entries=args.ledger_max_entries)
+            ledger_max_entries=args.ledger_max_entries,
+            ledger_state_horizon_seconds=
+            args.ledger_state_horizon_seconds)
     except (OSError, ValueError) as error:
         print(json.dumps({"schema": SCHEMA, "error": str(error)},
                          sort_keys=True))

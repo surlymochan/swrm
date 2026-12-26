@@ -302,6 +302,21 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
         report_counts["expired_consumed_plans"] = \
             seed["expired_consumed_plans"]
         report_counts["expired_plans"] = seed["expired_plans"]
+        # M74 state-horizon expiries are surfaced, never
+        # silent: retained detail plus these counts
+        # reproduces the unexpired totals.
+        if seed["cooldown_horizon_s"] is not None:
+            report_counts["cooldown_horizon_s"] = \
+                seed["cooldown_horizon_s"]
+        for field in ("expired_cooldown_fingerprints",
+                      "expired_orphans", "expired_anomalies",
+                      "expired_legacy_results",
+                      "expired_plan_refs"):
+            if seed[field]:
+                report_counts[field] = seed[field]
+        if seed["expired_legacy_results"]:
+            report_counts["legacy_results"] += \
+                seed["expired_legacy_results"]
     report = {
         "schema": SCHEMA,
         "generated_at": now,
@@ -391,10 +406,18 @@ def _plan_check(rows, plan, orphans, seed=None):
     ran = any(r.get("result") in ("action_started",) + RESULT_RESULTS
                for plan_rows in by_fingerprint.values()
                for r in plan_rows)
-    return {"plan_fingerprint": pfp, "plan_consumed": plan_consumed,
+    check = {"plan_fingerprint": pfp, "plan_consumed": plan_consumed,
             "missing_consumption_marker": ran and not plan_consumed,
             "actions": checked, "never_started": never_started,
             "extra_actions": extra}
+    expired_refs = seed["expired_plan_ref_counts"].get(pfp, 0) \
+        if seed else 0
+    if expired_refs:
+        # Pruned detail for this plan expired under the M74
+        # state horizon: never_started may mean "detail
+        # expired", not "never ran".
+        check["pruned_detail_expired_refs"] = expired_refs
+    return check
 
 def audit_ledger(ledger_path, now=None, cooldown_s=None, plan=None,
                  lock_timeout_seconds=None):
