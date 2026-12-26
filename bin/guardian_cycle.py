@@ -254,6 +254,12 @@ DEFAULT_BACKOFF_MAX_S = 300.0
 MAX_BACKOFF_S = 3600.0
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 MAX_CONSECUTIVE_FAILURES = 1000
+# M72 history retention bounds: at least a checkpoint plus one
+# retained entry; the cap keeps a typo from silently disabling
+# the bound the operator asked for.
+MIN_HISTORY_MAX_ENTRIES = 2
+MAX_HISTORY_MAX_ENTRIES = 1000000
+HISTORY_CHECKPOINT_KIND = "history_checkpoint"
 
 
 def _load_sibling(name):
@@ -392,6 +398,28 @@ def validate_subjects(subjects):
     if len(valid) > MAX_SUBJECTS:
         raise ValueError("too many subjects (max %d)" % MAX_SUBJECTS)
     return valid
+
+
+def validate_history_max_entries(value):
+    """Opt-in history bound (M72) or raise ValueError.
+
+    None (the default) means unbounded, exactly pre-M72. A given
+    value must be an integer in
+    [MIN_HISTORY_MAX_ENTRIES, MAX_HISTORY_MAX_ENTRIES]: anything
+    else is a config error (exit 2), never a silent clamp, because
+    clamping a retention bound either destroys ledger history the
+    operator meant to keep or keeps history they meant to bound.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not MIN_HISTORY_MAX_ENTRIES <= value \
+            <= MAX_HISTORY_MAX_ENTRIES:
+        raise ValueError(
+            "--history-max-entries must be an integer between %d "
+            "and %d" % (MIN_HISTORY_MAX_ENTRIES,
+                        MAX_HISTORY_MAX_ENTRIES))
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -1344,8 +1372,8 @@ def _summarize_recovery_audit(cycles):
     return summary
 
 
-def summarize_history(entries):
-    """Aggregate readback over ledger entries (pure, no I/O)."""
+def _summarize_plain(entries):
+    """Aggregate over non-checkpoint entries (pure, no I/O)."""
     cycles = [e for e in entries if e.get("kind") == "cycle"]
     stops = [e for e in entries if e.get("kind") == "supervisor_stop"]
     failed = [e for e in cycles if e.get("status") != "ok"]
@@ -1384,6 +1412,335 @@ def summarize_history(entries):
     if recovery_audit is not None:
         summary["recovery_audit"] = recovery_audit
     return summary
+
+
+
+
+# ---------------------------------------------------------------------------
+# History retention (M72, #468): bounded ledger, exact checkpoint
+# ---------------------------------------------------------------------------
+
+def _is_checkpoint(entry):
+    return isinstance(entry, dict) \
+        and entry.get("kind") == HISTORY_CHECKPOINT_KIND
+
+
+def _distinct_fingerprints(entries):
+    """Distinct valid findings fingerprints, mirroring the audit
+    summary's row selection (only cycles whose audit counts clean
+    to a non-empty row contribute)."""
+    found = set()
+    for entry in entries:
+        if entry.get("kind") != "cycle":
+            continue
+        counts = entry.get("recovery_audit_counts")
+        if not isinstance(counts, dict):
+            continue
+        cleaned = [key for key in RECOVERY_AUDIT_COUNT_KEYS
+                   + RECOVERY_AUDIT_STREAK_KEYS
+                   + RECOVERY_AUDIT_HOOK_KEYS
+                   if _clean_count(counts.get(key)) is not None]
+        if not cleaned:
+            continue
+        fingerprint = entry.get(
+            "recovery_audit_findings_fingerprint")
+        if isinstance(fingerprint, str) and fingerprint:
+            found.add(fingerprint)
+    return found
+
+
+def _checkpoint_distinct(entry):
+    values = entry.get("distinct_findings_fingerprints")
+    if not isinstance(values, list):
+        return set()
+    return {value for value in values
+            if isinstance(value, str) and value}
+
+
+def _int_field(summary, key):
+    value = _clean_count(summary.get(key)) \
+        if isinstance(summary, dict) else None
+    return value or 0
+
+
+def _merge_fingerprint(base, tail):
+    if base is None and tail is None:
+        return None
+    base = base if isinstance(base, dict) else {}
+    tail = tail if isinstance(tail, dict) else {}
+    base_totals = base.get("totals") \
+        if isinstance(base.get("totals"), dict) else {}
+    tail_totals = tail.get("totals") \
+        if isinstance(tail.get("totals"), dict) else {}
+    totals = {}
+    for key in FINGERPRINT_TOTAL_KEYS:
+        totals[key] = _int_field(base_totals, key) \
+            + _int_field(tail_totals, key)
+    for key in FINGERPRINT_OPTIONAL_TOTAL_KEYS:
+        if key in base_totals or key in tail_totals:
+            totals[key] = _int_field(base_totals, key) \
+                + _int_field(tail_totals, key)
+    last = tail.get("last_unresolved_total")
+    if last is None:
+        last = base.get("last_unresolved_total")
+    maxima = [value for value in (base.get("max_unresolved_total"),
+                                  tail.get("max_unresolved_total"))
+              if _clean_count(value) is not None]
+    return {
+        "cycles": _int_field(base, "cycles")
+        + _int_field(tail, "cycles"),
+        "totals": totals,
+        "last_unresolved_total": last,
+        "max_unresolved_total": max(maxima) if maxima else None,
+    }
+
+
+def _merge_recovery(base, tail):
+    if base is None and tail is None:
+        return None
+    base = base if isinstance(base, dict) else {}
+    tail = tail if isinstance(tail, dict) else {}
+    base_totals = base.get("totals") \
+        if isinstance(base.get("totals"), dict) else {}
+    tail_totals = tail.get("totals") \
+        if isinstance(tail.get("totals"), dict) else {}
+    return {
+        "cycles": _int_field(base, "cycles")
+        + _int_field(tail, "cycles"),
+        "totals": {key: _int_field(base_totals, key)
+                   + _int_field(tail_totals, key)
+                   for key in RECOVERY_COUNT_KEYS},
+    }
+
+
+def _merge_recovery_audit(base, tail, base_distinct, tail_distinct):
+    if base is None and tail is None:
+        return None
+    base = base if isinstance(base, dict) else {}
+    tail = tail if isinstance(tail, dict) else {}
+    # ``last`` is the final audit row's gauges, even when that row
+    # carried none: a tail with any audit row wins outright.
+    if _int_field(tail, "cycles") > 0:
+        last = tail.get("last") \
+            if isinstance(tail.get("last"), dict) else {}
+    else:
+        last = base.get("last") \
+            if isinstance(base.get("last"), dict) else {}
+    base_max = base.get("max") \
+        if isinstance(base.get("max"), dict) else {}
+    tail_max = tail.get("max") \
+        if isinstance(tail.get("max"), dict) else {}
+    maximum = {}
+    for key in RECOVERY_AUDIT_GAUGE_KEYS:
+        values = [_clean_count(source.get(key))
+                  for source in (base_max, tail_max)]
+        values = [value for value in values if value is not None]
+        if values:
+            maximum[key] = max(values)
+    summary = {
+        "cycles": _int_field(base, "cycles")
+        + _int_field(tail, "cycles"),
+        "cycles_with_findings":
+            _int_field(base, "cycles_with_findings")
+            + _int_field(tail, "cycles_with_findings"),
+        "last": dict(last),
+        "max": maximum,
+    }
+    if "findings_streak_current" in tail:
+        summary["findings_streak_current"] = \
+            tail["findings_streak_current"]
+    elif "findings_streak_current" in base:
+        summary["findings_streak_current"] = \
+            base["findings_streak_current"]
+    for key in ("findings_streak_max",
+                "findings_unchanged_streak_max",
+                "escalation_hook_attempts_max"):
+        values = [_clean_count(source.get(key))
+                  for source in (base, tail) if key in source]
+        values = [value for value in values if value is not None]
+        if values:
+            summary[key] = max(values)
+    for key in ("cycles_escalated", "escalation_hook_fired_total",
+                "escalation_hook_failed_total"):
+        if key in base or key in tail:
+            summary[key] = _int_field(base, key) \
+                + _int_field(tail, key)
+    distinct = set(base_distinct) | set(tail_distinct)
+    if distinct or "distinct_findings_fingerprints" in base \
+            or "distinct_findings_fingerprints" in tail:
+        summary["distinct_findings_fingerprints"] = len(distinct)
+        if "last_findings_fingerprint" in tail:
+            summary["last_findings_fingerprint"] = \
+                tail["last_findings_fingerprint"]
+        else:
+            summary["last_findings_fingerprint"] = \
+                base.get("last_findings_fingerprint")
+    return summary
+
+
+def _merge_summary(base, tail, base_distinct, tail_distinct):
+    """Exact merge of a pruned-prefix summary with a tail summary.
+
+    Every field summarize_history produced over the unpruned
+    ledger is reproduced: additive fields sum, gauges take the
+    tail's last / the overall max, first/last timestamps keep
+    their ends. ``history_pruned_entries`` is recomputed by the
+    caller, never carried.
+    """
+    base = base if isinstance(base, dict) else {}
+    failures = {}
+    for source in (base, tail):
+        stages = source.get("failures_by_stage")
+        if isinstance(stages, dict):
+            for stage, count in stages.items():
+                cleaned = _clean_count(count)
+                if isinstance(stage, str) and cleaned is not None:
+                    failures[stage] = failures.get(stage, 0) + cleaned
+    durations = [source.get("total_duration_s")
+                 for source in (base, tail)]
+    merged = {
+        "schema": SCHEMA_HISTORY_SUMMARY,
+        "entries": _int_field(base, "entries")
+        + _int_field(tail, "entries"),
+        "cycles": _int_field(base, "cycles")
+        + _int_field(tail, "cycles"),
+        "cycles_ok": _int_field(base, "cycles_ok")
+        + _int_field(tail, "cycles_ok"),
+        "cycles_failed": _int_field(base, "cycles_failed")
+        + _int_field(tail, "cycles_failed"),
+        "failures_by_stage": failures,
+        "max_consecutive_failures": max(
+            _int_field(base, "max_consecutive_failures"),
+            _int_field(tail, "max_consecutive_failures")),
+        "total_duration_s": round(sum(
+            value for value in durations if _finite(value)), 6),
+        "first_started_at": base.get("first_started_at")
+        if base.get("first_started_at") is not None
+        else tail.get("first_started_at"),
+        "last_started_at": tail.get("last_started_at")
+        if _int_field(tail, "cycles") > 0
+        else base.get("last_started_at"),
+        "last_status": tail.get("last_status")
+        if _int_field(tail, "cycles") > 0
+        else base.get("last_status"),
+        "last_stop_reason": tail.get("last_stop_reason")
+        if _int_field(tail, "supervisor_stops") > 0
+        else base.get("last_stop_reason"),
+        "supervisor_stops": _int_field(base, "supervisor_stops")
+        + _int_field(tail, "supervisor_stops"),
+    }
+    fingerprint = _merge_fingerprint(
+        base.get("fingerprint"), tail.get("fingerprint"))
+    if fingerprint is not None:
+        merged["fingerprint"] = fingerprint
+    recovery = _merge_recovery(
+        base.get("recovery"), tail.get("recovery"))
+    if recovery is not None:
+        merged["recovery"] = recovery
+    audit = _merge_recovery_audit(
+        base.get("recovery_audit"), tail.get("recovery_audit"),
+        base_distinct, tail_distinct)
+    if audit is not None:
+        merged["recovery_audit"] = audit
+    return merged
+
+
+def summarize_history(entries):
+    """Aggregate readback over ledger entries (pure, no I/O).
+
+    Checkpoint entries (M72 retention) merge their pruned-prefix
+    aggregate with the retained tail exactly; a ledger without
+    checkpoints summarizes byte-identically to pre-M72. The one
+    new field, ``history_pruned_entries``, appears only when a
+    checkpoint is present so pruning is always visible.
+    """
+    checkpoints = [e for e in entries if _is_checkpoint(e)]
+    rest = [e for e in entries if not _is_checkpoint(e)]
+    tail = _summarize_plain(rest)
+    if not checkpoints:
+        return tail
+    base = None
+    base_distinct = set()
+    pruned = 0
+    for checkpoint in checkpoints:
+        summary = checkpoint.get("summary")
+        summary = summary if isinstance(summary, dict) else {}
+        distinct = _checkpoint_distinct(checkpoint)
+        if base is None:
+            base = summary
+            base_distinct = distinct
+        else:
+            base = _merge_summary(base, summary, base_distinct,
+                                  distinct)
+            base_distinct |= distinct
+        count = _clean_count(checkpoint.get("pruned_entries"))
+        pruned += count if count is not None \
+            else _int_field(summary, "entries")
+    merged = _merge_summary(base, tail, base_distinct,
+                            _distinct_fingerprints(rest))
+    merged["history_pruned_entries"] = pruned
+    return merged
+
+
+def compact_history(path, max_entries, now=None):
+    """Atomically bound the ledger to ``max_entries`` physical
+    lines: one checkpoint aggregating the pruned prefix plus the
+    newest ``max_entries - 1`` entries. Returns the physical
+    line count after compaction (unchanged when already within
+    bound). Corrupt input raises before anything is written, so
+    a damaged ledger is never destroyed by retention. Caller
+    must hold the supervisor lock (appends are serialized there).
+    """
+    validate_history_max_entries(max_entries)
+    entries = read_history(path)
+    if len(entries) <= max_entries:
+        return len(entries)
+    keep = max_entries - 1
+    pruned, tail = entries[:-keep], entries[-keep:]
+    summary = summarize_history(pruned)
+    summary.pop("history_pruned_entries", None)
+    distinct = set()
+    for entry in pruned:
+        if _is_checkpoint(entry):
+            distinct |= _checkpoint_distinct(entry)
+    distinct |= _distinct_fingerprints(
+        [e for e in pruned if not _is_checkpoint(e)])
+    checkpoint = {
+        "schema": SCHEMA_HISTORY,
+        "kind": HISTORY_CHECKPOINT_KIND,
+        "pruned_entries": summary["entries"],
+        "summary": summary,
+        "distinct_findings_fingerprints": sorted(distinct),
+        "compacted_at": now,
+    }
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory,
+                               prefix=".guardian-history-",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for entry in [checkpoint] + tail:
+                handle.write(json.dumps(entry, sort_keys=True)
+                             + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:  # make the rename itself durable where supported
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+    return max_entries
 
 
 # ---------------------------------------------------------------------------
@@ -2131,7 +2488,8 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                    max_cycles=1, backoff_base=None, backoff_max=None,
                    max_consecutive_failures=
                    DEFAULT_MAX_CONSECUTIVE_FAILURES,
-                   history_path=None, stop_path=None,
+                   history_path=None, history_max_entries=None,
+                   stop_path=None,
                    stop_requested_fn=None, sleep_fn=None, now=None,
                    now_fn=None, **cycle_kwargs):
     """Continuous bounded supervision under one lock (M54, #377).
@@ -2146,7 +2504,14 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
     when the real sleep is used. Every cycle appends one history
     ledger line and the run appends a final ``supervisor_stop``
     record. Returns a summary dict with the cycle reports.
+
+    ``history_max_entries`` (M72, opt-in) bounds the history
+    ledger's physical lines via exact checkpoint compaction
+    under the supervisor lock; None keeps the pre-M72 unbounded
+    ledger byte-identical. A corrupt pre-existing ledger with
+    retention on fails closed before any cycle runs.
     """
+    validate_history_max_entries(history_max_entries)
     ctx = _loop_context(state_dir, cycle_kwargs, supervised=True)
     interval = clamp_interval(interval)
     count = effective_cycle_count(interval, max_cycles)
@@ -2194,7 +2559,17 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
     audit_prev_findings = False
     stop_reason = "completed"
     virtual_now = base_now
+    history_count = None
     try:
+        if history_max_entries is not None:
+            # Fail closed on a corrupt stock ledger and bound an
+            # already-oversized one before the first cycle; the
+            # count is then tracked in memory (appends here are
+            # the only writers, serialized by the lock).
+            history_count = len(read_history(history_path))
+            if history_count > history_max_entries:
+                history_count = compact_history(
+                    history_path, history_max_entries, now=base_now)
         for index in range(count):
             if stop_requested():
                 stop_reason = "stop_requested"
@@ -2217,6 +2592,13 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                     "consecutive_failures": consecutive,
                     "at": cycle_now,
                 })
+                if history_max_entries is not None:
+                    try:
+                        compact_history(history_path,
+                                        history_max_entries,
+                                        now=cycle_now)
+                    except Exception:
+                        pass  # the interrupt itself must propagate
                 raise
             reports.append(report)
             if report["status"] == "ok":
@@ -2328,6 +2710,12 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                 history_entry[
                     "recovery_audit_findings_fingerprint"] = fingerprint
             append_history(history_path, history_entry)
+            if history_max_entries is not None:
+                history_count += 1
+                if history_count > history_max_entries:
+                    history_count = compact_history(
+                        history_path, history_max_entries,
+                        now=cycle_now)
             if limit_hit:
                 stop_reason = "max_consecutive_failures"
                 break
@@ -2349,6 +2737,11 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
             "at": (reports[-1].get("finished_at") if reports
                    else base_now),
         })
+        if history_max_entries is not None:
+            history_count += 1
+            if history_count > history_max_entries:
+                compact_history(history_path, history_max_entries,
+                                now=base_now)
     finally:
         release_lock(lock_path, token)
     if stop_reason == "stop_requested":
@@ -2462,6 +2855,12 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                         help="graceful-stop file (default "
                              "<state-dir>/stop); checked at cycle "
                              "boundaries, never auto-cleared")
+    parser.add_argument("--history-max-entries", type=int,
+                        help="opt-in history ledger bound (M72, "
+                             "--loop only): compact to a checkpoint "
+                             "plus the newest entries so physical "
+                             "lines never exceed this count; summary "
+                             "stays exact")
     parser.add_argument("--history-summary", action="store_true",
                         help="print the history ledger summary and "
                              "exit (read-only, runs no cycle)")
@@ -2664,6 +3063,19 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                              "JSON file")
     args = parser.parse_args(argv)
 
+    if args.history_max_entries is not None:
+        try:
+            validate_history_max_entries(args.history_max_entries)
+            if args.history_summary or not args.loop:
+                raise ValueError(
+                    "--history-max-entries requires --loop: "
+                    "retention bounds the supervised ledger a "
+                    "single cycle or read-only summary never "
+                    "writes")
+        except ValueError as error:
+            print("guardian_cycle: %s" % error, file=sys.stderr)
+            return 2
+
     if args.history_summary:
         history_path = args.history_file or os.path.join(
             args.state_dir, HISTORY_NAME)
@@ -2828,6 +3240,7 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                     max_consecutive_failures=
                     args.max_consecutive_failures,
                     history_path=args.history_file,
+                    history_max_entries=args.history_max_entries,
                     stop_path=args.stop_file,
                     stop_requested_fn=lambda: stop_flag["requested"],
                     **common)
