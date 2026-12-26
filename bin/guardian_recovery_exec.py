@@ -1228,7 +1228,8 @@ def _signal_hook_tree(proc, sig):
         except (ProcessLookupError, PermissionError, OSError):
             pass  # group already gone; fall through to proc
     try:
-        if sig == signal.SIGKILL:
+        # signal.SIGKILL does not exist on Windows.
+        if sig == getattr(signal, "SIGKILL", None):
             proc.kill()
         else:
             proc.terminate()
@@ -1285,17 +1286,20 @@ def _run_hook_bounded(argv, timeout_s):
     for reader in readers:
         reader.join(max(0.0, deadline - time.monotonic()))
     truncated = any(reader.is_alive() for reader in readers)
-    if truncated:
-        for name in ("stdout", "stderr"):
-            try:
-                getattr(proc, name).close()
-            except OSError:
-                pass
+    for name in ("stdout", "stderr"):
+        try:
+            getattr(proc, name).close()
+        except OSError:
+            pass
     outcome = {"returncode": returncode, "timed_out": timed_out}
     for name in ("stdout", "stderr"):
         tail_bytes, total, discarded = sinks[name].snapshot()
-        outcome[name + "_tail"] = _tail(
-            tail_bytes.decode("utf-8", "replace"))
+        # Universal-newline translation, as the pre-M75
+        # text-mode capture did (Windows hooks emit CRLF);
+        # byte counts stay raw observed bytes.
+        text = tail_bytes.decode("utf-8", "replace") \
+            .replace("\r\n", "\n").replace("\r", "\n")
+        outcome[name + "_tail"] = _tail(text)
         outcome[name + "_bytes"] = total
         truncated = truncated or discarded
     outcome["truncated"] = truncated
