@@ -74,8 +74,10 @@ class DiagnosisHookBoundsTests(unittest.TestCase):
         result = self.run_hook(
             "import sys, json;"
             "ctx = json.load(sys.stdin);"
-            "print(ctx['fingerprint'], ctx['episode'])")
-        expected = hashlib.sha256(b"abc123 1\n").hexdigest()
+            "sys.stdout.buffer.write("
+            " ('%s %s' % (ctx['fingerprint'],"
+            " ctx['episode'])).encode())")
+        expected = hashlib.sha256(b"abc123 1").hexdigest()
         self.assertEqual(result["status"], "done")
         self.assertEqual(result["digest"], expected)
         self.assertFalse(result["output_truncated"])
