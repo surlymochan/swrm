@@ -844,16 +844,21 @@ def _run_escalation_hook(config, context):
             output = proc.get("output") or b""
             if isinstance(output, str):
                 output = output.encode("utf-8", "replace")
-        else:
-            proc = subprocess.run(
-                argv, shell=False,
-                timeout=config["escalation_hook_timeout_seconds"],
-                input=json.dumps(context, sort_keys=True).encode(
-                    "utf-8"),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            returncode = proc.returncode
-            output = (proc.stdout or b"") + (proc.stderr or b"")
+            outcome["exit_code"] = returncode
+            outcome["status"] = \
+                "done" if returncode == 0 else "failed"
+            outcome["digest"] = hashlib.sha256(
+                output[:limit]).hexdigest()
+            outcome["output_truncated"] = len(output) > limit
+            return outcome
+        # M77: bounded capture + process-tree timeout, shared with
+        # the diagnosis hook; digest/truncated semantics unchanged.
+        result = fingerprint_mod.run_hook_bounded(
+            argv, config["escalation_hook_timeout_seconds"],
+            json.dumps(context, sort_keys=True).encode("utf-8"))
     except subprocess.TimeoutExpired as error:
+        # Injected runners may still signal timeout this way; the
+        # bounded real path reports timed_out instead.
         output = (error.stdout or b"") + (error.stderr or b"")
         if isinstance(output, str):
             output = output.encode("utf-8", "replace")
@@ -866,10 +871,14 @@ def _run_escalation_hook(config, context):
         outcome["error"] = ("%s: %s" % (type(error).__name__, error)
                             )[:200]
         return outcome
-    outcome["exit_code"] = returncode
-    outcome["status"] = "done" if returncode == 0 else "failed"
-    outcome["digest"] = hashlib.sha256(output[:limit]).hexdigest()
-    outcome["output_truncated"] = len(output) > limit
+    outcome["digest"] = result["digest"]
+    outcome["output_truncated"] = result["output_truncated"]
+    if result["timed_out"]:
+        outcome["status"] = "timeout"
+        return outcome
+    outcome["exit_code"] = result["returncode"]
+    outcome["status"] = \
+        "done" if result["returncode"] == 0 else "failed"
     return outcome
 
 

@@ -93,6 +93,18 @@ one attempt already made. Retry options without a hook, a
 cooldown without an attempt bound, and non-integer or < 1 values
 are configuration errors (exit 2), never silently ignored.
 
+Bounded hook execution (M77 slice 1, #493): the diagnosis hook
+(and, via ``run_hook_bounded``, the guardian_cycle escalation
+hook) no longer buffers output whole before truncating, and its
+timeout bounds the whole process tree -- streaming prefix sinks
+keep only the first ``HOOK_OUTPUT_LIMIT_BYTES`` per stream while
+counting totals (digest/truncated semantics byte-identical),
+POSIX hooks lead their own process group (SIGTERM -> grace ->
+SIGKILL on timeout), and a bounded drain grace keeps a
+pipe-holding grandchild from stalling the supervisor or
+misclassifying a finished hook as timed out. Mirrors the M75
+recovery-hook bounds; no shape or default changes.
+
 Reopen cooldown (M56 slice 1, #388): opt-in
 ``--reopen-cooldown-seconds`` (default 0). With 0, behaviour is
 exactly M55: a resolved fingerprint that reappears always starts a
@@ -195,9 +207,11 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -219,6 +233,13 @@ MAX_HOOK_RUNS_PER_SCAN = 20
 DEFAULT_HOOK_TIMEOUT_S = 60.0
 MAX_HOOK_TIMEOUT_S = 3600.0
 HOOK_OUTPUT_LIMIT_BYTES = 8192
+# M77 bounded hook execution (mirrors the M75 recovery-hook bounds):
+# grace between SIGTERM and SIGKILL to the hook's process group, and
+# the bounded drain wait after exit/timeout so a grandchild holding
+# the pipes cannot stall or misclassify the hook.
+HOOK_KILL_GRACE_S = 2.0
+HOOK_DRAIN_GRACE_S = 1.0
+_HOOK_READ_CHUNK = 65536
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _ALLOWED_PLACEHOLDERS = ("fingerprint", "subject", "episode")
 
@@ -649,6 +670,163 @@ def validate_hook_retry(hook_argv, max_attempts=None,
                           if retry_after_scans is not None else 1)
 
 
+class _HookPrefixSink:
+    """Bounded prefix sink for one hook stream (M77).
+
+    Keeps only the first ``HOOK_OUTPUT_LIMIT_BYTES`` bytes and
+    counts every observed byte, so supervisor memory is
+    independent of hook output volume. Keeping the prefix of each
+    stream separately reproduces the historical combined digest
+    exactly: ``(stdout + stderr)[:limit]`` equals
+    ``(stdout_prefix + stderr_prefix)[:limit]``.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._prefix = bytearray()
+        self.total_bytes = 0
+
+    def feed(self, chunk):
+        with self._lock:
+            self.total_bytes += len(chunk)
+            room = HOOK_OUTPUT_LIMIT_BYTES - len(self._prefix)
+            if room > 0:
+                self._prefix.extend(chunk[:room])
+
+    def snapshot(self):
+        with self._lock:
+            return bytes(self._prefix), self.total_bytes
+
+
+def _drain_hook_stream(stream, sink):
+    """Drain one hook pipe into ``sink`` until EOF (M77)."""
+    try:
+        fd = stream.fileno()
+        while True:
+            chunk = os.read(fd, _HOOK_READ_CHUNK)
+            if not chunk:
+                return
+            sink.feed(chunk)
+    except OSError:
+        return  # pipe closed under us (drain-grace cutoff)
+
+
+def _signal_hook_tree(proc, sig):
+    """Signal the hook's whole process group (M77, M75 pattern).
+
+    POSIX: the hook leads its own session/group, so killpg
+    reaches children it spawned. Windows stdlib has no killpg;
+    terminate/kill the hook itself (best-effort).
+    """
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass  # group already gone; fall through to proc
+    try:
+        # signal.SIGKILL does not exist on Windows.
+        if sig == getattr(signal, "SIGKILL", None):
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def run_hook_bounded(argv, timeout, input_bytes):
+    """Run one hook with bounded output and tree timeout (M77).
+
+    Shared by the diagnosis hook (here) and the recovery-audit
+    escalation hook (``guardian_cycle``). Returns a dict:
+    ``returncode`` (None on timeout), ``timed_out``, ``digest``
+    (sha256 of ``(stdout + stderr)[:HOOK_OUTPUT_LIMIT_BYTES]``,
+    byte-identical to the pre-M77 capture-then-truncate digest),
+    ``output_truncated`` (combined observed total over the limit,
+    or a stream still open at the drain-grace cutoff) and the
+    observed ``stdout_bytes`` / ``stderr_bytes`` totals (lower
+    bounds when the drain was cut short). Raises ``OSError`` when
+    the hook cannot start, as ``subprocess.run`` did.
+
+    Pre-M77 both hooks used ``subprocess.run`` with PIPE capture:
+    output was buffered whole before truncation (a spewing hook
+    could OOM the supervisor), timeout killed only the direct
+    child (grandchildren survived as orphans), and a grandchild
+    holding the pipes past the hook's own exit misclassified a
+    successful hook as ``timeout``.
+    """
+    popen_kwargs = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_kwargs["creationflags"] = \
+            subprocess.CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(
+        argv, shell=False, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        **popen_kwargs)
+    sinks = {"stdout": _HookPrefixSink(),
+             "stderr": _HookPrefixSink()}
+    readers = []
+    for name in ("stdout", "stderr"):
+        reader = threading.Thread(
+            target=_drain_hook_stream,
+            args=(getattr(proc, name), sinks[name]),
+            daemon=True)
+        reader.start()
+        readers.append(reader)
+
+    def feed_stdin():
+        try:
+            proc.stdin.write(input_bytes)
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    writer = threading.Thread(target=feed_stdin, daemon=True)
+    writer.start()
+    timed_out = False
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        returncode = None
+        _signal_hook_tree(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=HOOK_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            _signal_hook_tree(proc, signal.SIGKILL)
+            proc.wait()
+    # Bounded drain: normally EOF follows exit at once; a
+    # grandchild inheriting the pipes must not stall us or turn
+    # a finished hook into a spurious timeout.
+    deadline = time.monotonic() + HOOK_DRAIN_GRACE_S
+    for reader in readers:
+        reader.join(max(0.0, deadline - time.monotonic()))
+    truncated = any(reader.is_alive() for reader in readers)
+    writer.join(max(0.0, deadline - time.monotonic()))
+    for name in ("stdout", "stderr", "stdin"):
+        try:
+            getattr(proc, name).close()
+        except OSError:
+            pass
+    stdout_prefix, stdout_bytes = sinks["stdout"].snapshot()
+    stderr_prefix, stderr_bytes = sinks["stderr"].snapshot()
+    combined = (stdout_prefix + stderr_prefix)[
+        :HOOK_OUTPUT_LIMIT_BYTES]
+    truncated = truncated or (
+        stdout_bytes + stderr_bytes > HOOK_OUTPUT_LIMIT_BYTES)
+    return {"returncode": returncode, "timed_out": timed_out,
+            "digest": hashlib.sha256(combined).hexdigest(),
+            "output_truncated": truncated,
+            "stdout_bytes": stdout_bytes,
+            "stderr_bytes": stderr_bytes}
+
+
 def _run_hook(hook_argv, entry, timeout, now, runner=None,
               attempt=None, max_attempts=None):
     """Run the diagnosis hook once for ``entry``; return diagnosis.
@@ -685,15 +863,22 @@ def _run_hook(hook_argv, entry, timeout, now, runner=None,
             output = proc.get("output") or b""
             if isinstance(output, str):
                 output = output.encode("utf-8", "replace")
-        else:
-            proc = subprocess.run(
-                argv, shell=False, timeout=timeout,
-                input=json.dumps(context, sort_keys=True).encode(
-                    "utf-8"),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            returncode = proc.returncode
-            output = (proc.stdout or b"") + (proc.stderr or b"")
+            diagnosis["exit_code"] = returncode
+            diagnosis["status"] = \
+                "done" if returncode == 0 else "failed"
+            diagnosis["digest"] = hashlib.sha256(
+                output[:HOOK_OUTPUT_LIMIT_BYTES]).hexdigest()
+            diagnosis["output_truncated"] = \
+                len(output) > HOOK_OUTPUT_LIMIT_BYTES
+            return diagnosis
+        # M77: bounded capture + process-tree timeout; digest and
+        # truncated semantics unchanged (see run_hook_bounded).
+        result = run_hook_bounded(
+            argv, timeout,
+            json.dumps(context, sort_keys=True).encode("utf-8"))
     except subprocess.TimeoutExpired as error:
+        # Injected runners may still signal timeout this way; the
+        # bounded real path reports timed_out instead.
         output = (error.stdout or b"") + (error.stderr or b"")
         if isinstance(output, str):
             output = output.encode("utf-8", "replace")
@@ -707,12 +892,14 @@ def _run_hook(hook_argv, entry, timeout, now, runner=None,
         diagnosis["error"] = ("%s: %s" % (type(error).__name__, error)
                               )[:200]
         return diagnosis
-    diagnosis["exit_code"] = returncode
-    diagnosis["status"] = "done" if returncode == 0 else "failed"
-    diagnosis["digest"] = hashlib.sha256(
-        output[:HOOK_OUTPUT_LIMIT_BYTES]).hexdigest()
-    diagnosis["output_truncated"] = \
-        len(output) > HOOK_OUTPUT_LIMIT_BYTES
+    diagnosis["digest"] = result["digest"]
+    diagnosis["output_truncated"] = result["output_truncated"]
+    if result["timed_out"]:
+        diagnosis["status"] = "timeout"
+        return diagnosis
+    diagnosis["exit_code"] = result["returncode"]
+    diagnosis["status"] = \
+        "done" if result["returncode"] == 0 else "failed"
     return diagnosis
 
 
