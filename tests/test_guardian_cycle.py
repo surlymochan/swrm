@@ -247,6 +247,52 @@ class LockTests(CycleTestBase):
         report = self.run_one(host_id="host-a")
         self.assertEqual(report["status"], "ok")
 
+    def test_reclaim_interleaving_yields_exactly_one_holder(self):
+        # M76 (#487): on main, a contender that read a stale holder
+        # unlinked a competitor's freshly reclaimed lock and both
+        # held it. The critical section is now serialised: a
+        # competitor attempting to reclaim mid-section cannot enter
+        # (bounded mutex wait, patched short) and the first
+        # contender's lock survives intact.
+        self.write_lock(424242)
+        lock = os.path.join(self.state, "cycle.lock")
+        orig = gc._lock_holder
+        outcome = {}
+
+        def interleaved(lock_path, now, pid_alive, stale_after):
+            holder, stale = orig(lock_path, now, pid_alive,
+                                 stale_after)
+            if stale and "competitor" not in outcome:
+                outcome["competitor"] = "pending"
+                try:
+                    gc.acquire_lock(lock_path, now=now,
+                                    pid_alive=lambda pid: False)
+                    outcome["competitor"] = "acquired"
+                except gc.LockHeldError:
+                    outcome["competitor"] = "refused"
+            return holder, stale
+
+        with mock.patch.object(gc, "_lock_holder", interleaved), \
+                mock.patch.object(gc, "LOCK_MUTEX_TIMEOUT_S", 0.2):
+            token = gc.acquire_lock(lock, now=NOW,
+                                    pid_alive=lambda pid: False)
+        self.assertEqual(outcome["competitor"], "refused")
+        with open(lock, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["token"], token)
+        gc.release_lock(lock, token)
+        self.assertFalse(os.path.exists(lock))
+
+    def test_release_cannot_delete_recreated_lock(self):
+        # M76: old holder's release after reclaim+recreate must not
+        # delete the new holder's lock.
+        os.makedirs(self.state, exist_ok=True)
+        lock = os.path.join(self.state, "cycle.lock")
+        token = gc.acquire_lock(lock, now=NOW)
+        self.write_lock(os.getpid())  # recreated by a new holder
+        gc.release_lock(lock, token)
+        with open(lock, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["token"], "holder")
+
     def test_corrupt_fresh_lock_is_not_stolen(self):
         os.makedirs(self.state)
         lock = os.path.join(self.state, "cycle.lock")

@@ -204,6 +204,7 @@ contract changes. Reports carry no file paths.
 """
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -217,6 +218,12 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
+
+try:
+    import fcntl
+except ImportError:  # Windows: no fcntl; _flock() falls back to msvcrt.
+    fcntl = None
+    import msvcrt
 
 SCHEMA_REPORT = "guardian-cycle/1"
 SCHEMA_RUN = "guardian-cycle-run/1"
@@ -1804,13 +1811,95 @@ def _pid_alive(pid):
     return True
 
 
+
+# M76: the cycle lock file alone cannot make reclaim atomic --
+# check-holder-then-unlink is TOCTOU: a contender that read a stale
+# holder could unlink a competitor's freshly reclaimed lock and both
+# would believe they hold it (reproduced deterministically, #487).
+# Acquire/release critical sections are therefore serialised by a
+# ``<lock>.mutex`` sidecar flock (the M64 ledger-lock pattern:
+# fcntl/msvcrt, bounded polling wait, sidecar never unlinked, fd
+# non-inheritable). The mutex is held only for the brief
+# check/unlink/create section, never across a cycle; the kernel
+# releases it if the holder dies mid-section.
+LOCK_MUTEX_TIMEOUT_S = 30.0
+_LOCK_MUTEX_POLL_S = 0.05
+
+if fcntl is not None:
+    _FLOCK_EX = fcntl.LOCK_EX
+    _FLOCK_NB = fcntl.LOCK_NB
+    _FLOCK_UN = fcntl.LOCK_UN
+else:  # pragma: no cover - exercised on Windows only
+    _FLOCK_EX = 0x1
+    _FLOCK_NB = 0x2
+    _FLOCK_UN = 0x4
+
+
+def _flock(handle, op):
+    """Exclusive advisory lock; contention -> BlockingIOError."""
+    if fcntl is not None:
+        fcntl.flock(handle, op)
+        return
+    fd = handle.fileno()  # noqa: F821 - msvcrt imported above
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        pass
+    if op & _FLOCK_UN:  # pragma: no cover - Windows only
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    try:  # pragma: no cover - Windows only
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        raise BlockingIOError(str(exc)) from exc
+
+
+@contextlib.contextmanager
+def _lock_mutex(lock_path):
+    """Serialise one acquire/release critical section (M76).
+
+    Bounded wait; on timeout raise LockHeldError (fail closed:
+    proceeding unserialised could delete another holder's lock).
+    The sidecar file may be created and is never unlinked.
+    """
+    mutex_path = lock_path + ".mutex"
+    directory = os.path.dirname(os.path.abspath(mutex_path))
+    os.makedirs(directory, exist_ok=True)
+    handle = open(mutex_path, "a+", encoding="utf-8")
+    try:
+        deadline = time.monotonic() + LOCK_MUTEX_TIMEOUT_S
+        while True:
+            try:
+                _flock(handle, _FLOCK_EX | _FLOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise LockHeldError(
+                        "guardian cycle lock mutex %s was not "
+                        "released within %g s; refusing to proceed "
+                        "unserialised" % (mutex_path,
+                                          LOCK_MUTEX_TIMEOUT_S))
+                time.sleep(_LOCK_MUTEX_POLL_S)
+        try:
+            yield
+        finally:
+            try:
+                _flock(handle, _FLOCK_UN)
+            except OSError:
+                pass
+    finally:
+        handle.close()
+
+
 def acquire_lock(lock_path, now=None, pid_alive=None,
                  stale_after=LOCK_STALE_AFTER_S):
     """Create the lock or raise LockHeldError; returns the token.
 
     A lock left by a dead pid, or older than ``stale_after`` seconds,
-    is reclaimed. Reclaim is race-safe: the file is unlinked and
-    re-created with O_EXCL, so two reclaimers cannot both win.
+    is reclaimed. The whole check/unlink/create section runs under
+    the M76 sidecar mutex and the holder is re-read inside it, so
+    two reclaimers cannot both win and neither can unlink the
+    other's fresh lock.
     """
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
@@ -1820,28 +1909,31 @@ def acquire_lock(lock_path, now=None, pid_alive=None,
     token = uuid.uuid4().hex
     payload = json.dumps({"pid": os.getpid(), "started_at": now,
                           "token": token}, sort_keys=True) + "\n"
-    for _attempt in range(3):
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            holder, stale = _lock_holder(lock_path, now, pid_alive,
-                                         stale_after)
-            if not stale:
-                raise LockHeldError(
-                    "guardian cycle already running for this state "
-                    "directory (lock held by pid %s); refusing to "
-                    "overlap" % (holder if holder is not None
-                                  else "unknown"))
+    with _lock_mutex(lock_path):
+        for _attempt in range(3):
             try:
-                os.unlink(lock_path)
-            except FileNotFoundError:
-                pass
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        return token
+                fd = os.open(lock_path,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                holder, stale = _lock_holder(lock_path, now,
+                                             pid_alive, stale_after)
+                if not stale:
+                    raise LockHeldError(
+                        "guardian cycle already running for this "
+                        "state directory (lock held by pid %s); "
+                        "refusing to overlap"
+                        % (holder if holder is not None
+                           else "unknown"))
+                try:
+                    os.unlink(lock_path)
+                except FileNotFoundError:
+                    pass
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return token
     raise LockHeldError("guardian cycle lock is contended; "
                         "refusing to overlap")
 
@@ -1871,17 +1963,28 @@ def _lock_holder(lock_path, now, pid_alive, stale_after):
 
 
 def release_lock(lock_path, token):
-    """Remove the lock only if it is still ours (token match)."""
+    """Remove the lock only if it is still ours (token match).
+
+    The check-and-unlink runs under the M76 sidecar mutex, so a
+    lock reclaimed and recreated by a new holder between the token
+    check and the unlink can never be deleted by the old holder.
+    """
     try:
-        with open(lock_path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+        with _lock_mutex(lock_path):
+            try:
+                with open(lock_path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                return
+            if isinstance(data, dict) and data.get("token") == token:
+                try:
+                    os.unlink(lock_path)
+                except OSError:
+                    pass
+    except LockHeldError:
+        # Mutex timeout: leave the lock file; stale reclaim by a
+        # later contender is the designed recovery path.
         return
-    if isinstance(data, dict) and data.get("token") == token:
-        try:
-            os.unlink(lock_path)
-        except OSError:
-            pass
 
 
 # ---------------------------------------------------------------------------
