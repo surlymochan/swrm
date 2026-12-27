@@ -12,7 +12,6 @@ import importlib.util
 import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -183,24 +182,39 @@ class LoopRenewalTests(HeartbeatBase):
         self.assertGreaterEqual(len(seen), 2)
 
     def test_supervised_wait_renews_during_long_wait(self):
-        # Real sleep path (no sleep_fn): a 0.65s interval with the
-        # heartbeat interval patched to 0.1s must renew in-wait,
-        # beyond the two boundary renewals.
+        # Real wait() path (no sleep_fn) under a fake monotonic
+        # clock: a 0.65s interval with the heartbeat interval
+        # patched to 0.1s renews in-wait at t=0.2/0.4/0.6 (the
+        # 0.2s poll granularity), beyond the two boundary
+        # renewals. Fake clock keeps this deterministic on slow
+        # CI runners (macos sleep overshoot flaked a real-clock
+        # version).
         seen = []
         orig = gc.renew_lock
 
         def spy(lock_path, token, now=None):
-            seen.append(time.monotonic())
+            seen.append(1)
             return orig(lock_path, token, now=now)
+
+        class FakeTime:
+            def __init__(self):
+                self.t = 0.0
+
+            def monotonic(self):
+                return self.t
+
+            def sleep(self, seconds):
+                self.t += seconds
 
         with mock.patch.object(gc, "renew_lock", spy), \
                 mock.patch.object(gc, "LOCK_HEARTBEAT_INTERVAL_S",
-                                  0.1):
+                                  0.1), \
+                mock.patch.object(gc, "time", FakeTime()):
             summary = gc.run_supervised(
                 self.state, interval=0.65, max_cycles=2,
-                sample_fn=fake_sample, policy=POLICY)
+                sample_fn=fake_sample, now=NOW, policy=POLICY)
         self.assertEqual(summary["cycles_run"], 2)
-        self.assertGreaterEqual(len(seen), 5)
+        self.assertEqual(len(seen), 5)
 
 
 if __name__ == "__main__":
