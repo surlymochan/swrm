@@ -180,9 +180,13 @@ Safety semantics:
   legitimately exceeds the stale bound (waits plus cycle time can
   pass 25h within the clamps) is never age-reclaimed. A lock whose
   pid is dead, or whose heartbeat is older than the stale bound
-  (hung holder / pid reuse), is reclaimed; an unparsable lock is
-  reclaimed only once it is stale by mtime, so a half-written live
-  lock is never stolen.
+  (hung holder / pid reuse), is reclaimed. Publication is atomic
+  (temp payload + hardlink, M79), so the lock path is never
+  observable half-written; an unparsable leftover is reclaimed
+  once past a short mtime grace, so a crashed acquire cannot
+  block restarts for the stale bound, while a fresh unparsable
+  lock is still never stolen. Heartbeat renewal is monotonic
+  against wall-clock step-back.
 - Atomic + fail-closed: every stage computes in memory first. Only
   a fully successful cycle persists observations / inventory /
   admission state / snapshot (temp file + ``os.replace`` each,
@@ -268,6 +272,16 @@ LOCK_STALE_AFTER_S = MAX_SPAN_S + MAX_STAGE_TIMEOUT_S
 # / MAX_BACKOFF_S, so boundary renewal alone would suffice -- the
 # in-wait renewal keeps the heartbeat fresh even if bounds change.
 LOCK_HEARTBEAT_INTERVAL_S = 60.0
+# An unparsable lock (empty/partial: a holder that died or failed
+# its write inside the old create-then-write window, or external
+# corruption) is reclaimable once its mtime is older than this
+# grace (M79). Acquire now publishes atomically (temp + link), so
+# a new holder never creates a corrupt lock, and the M76 mutex
+# means a corrupt lock observed under it has no live writer; the
+# grace only protects a hypothetical non-mutex writer mid-write.
+# Pre-M79 the bound was LOCK_STALE_AFTER_S (25h), so one crashed
+# acquire blocked every restart on the state dir for a day.
+LOCK_CORRUPT_GRACE_S = 60.0
 MAX_SUBJECTS = 1000
 MAX_ERROR_LEN = 500
 DEFAULT_BACKOFF_MAX_S = 300.0
@@ -1913,6 +1927,54 @@ def _lock_mutex(lock_path):
         handle.close()
 
 
+def _publish_lock(lock_path, payload):
+    """Atomically publish the lock payload; FileExists if held.
+
+    The payload is written to a temp file in the same directory,
+    fsynced, then hard-linked into place (M79): ``os.link`` fails
+    if the lock already exists and the lock path is never
+    observable empty or half-written, so a holder that dies or
+    fails its write mid-acquire leaves no corrupt lock behind.
+    Filesystems without hardlinks fall back to O_EXCL
+    create-then-write, unlinking the just-created file if the
+    write fails so a failed acquire never leaks its own empty
+    lock. The temp file is removed on every path.
+    """
+    directory = os.path.dirname(os.path.abspath(lock_path))
+    fd, tmp = tempfile.mkstemp(dir=directory,
+                               prefix=".guardian-lock-",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, lock_path)
+            return
+        except FileExistsError:
+            raise
+        except OSError:
+            pass  # no hardlink support: fall through to O_EXCL
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+            raise
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 def acquire_lock(lock_path, now=None, pid_alive=None,
                  stale_after=LOCK_STALE_AFTER_S):
     """Create the lock or raise LockHeldError; returns the token.
@@ -1920,10 +1982,12 @@ def acquire_lock(lock_path, now=None, pid_alive=None,
     A lock left by a dead pid, or whose heartbeat (newest of
     ``started_at`` / ``heartbeat_at``) is older than ``stale_after``
     seconds, is reclaimed; a live holder that keeps renewing its
-    heartbeat (M78) is never age-reclaimed. The whole
-    check/unlink/create section runs under the M76 sidecar mutex
-    and the holder is re-read inside it, so two reclaimers cannot
-    both win and neither can unlink the other's fresh lock.
+    heartbeat (M78) is never age-reclaimed. Publication is atomic
+    (M79, temp + link) and an unparsable leftover is reclaimable
+    after LOCK_CORRUPT_GRACE_S. The whole check/unlink/publish
+    section runs under the M76 sidecar mutex and the holder is
+    re-read inside it, so two reclaimers cannot both win and
+    neither can unlink the other's fresh lock.
     """
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
@@ -1937,8 +2001,7 @@ def acquire_lock(lock_path, now=None, pid_alive=None,
     with _lock_mutex(lock_path):
         for _attempt in range(3):
             try:
-                fd = os.open(lock_path,
-                             os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                _publish_lock(lock_path, payload)
             except FileExistsError:
                 holder, stale = _lock_holder(lock_path, now,
                                              pid_alive, stale_after)
@@ -1954,10 +2017,6 @@ def acquire_lock(lock_path, now=None, pid_alive=None,
                 except FileNotFoundError:
                     pass
                 continue
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
             return token
     raise LockHeldError("guardian cycle lock is contended; "
                         "refusing to overlap")
@@ -1971,13 +2030,16 @@ def _lock_holder(lock_path, now, pid_alive, stale_after):
     except (OSError, ValueError):
         data = None
     if not isinstance(data, dict):
-        # Half-written or corrupt: reclaim only once stale by mtime,
-        # so a live holder mid-write is never stolen from.
+        # Half-written or corrupt: reclaim once past the corrupt
+        # grace by mtime (M79). Fresh corrupt is refused untouched
+        # so a live holder mid-write is never stolen from; aged
+        # corrupt has no live writer (atomic publish + mutex) and
+        # must not block restarts for the 25h stale bound.
         try:
             age = now - os.path.getmtime(lock_path)
         except OSError:
             return None, True
-        return None, age > stale_after
+        return None, age > LOCK_CORRUPT_GRACE_S
     pid = data.get("pid")
     # Freshness is the newest finite stamp: a renewing holder (M78)
     # stays fresh however old started_at is; a pre-M78 lock file
@@ -1986,6 +2048,15 @@ def _lock_holder(lock_path, now, pid_alive, stale_after):
               if _finite(data.get(key))]
     if stamps and now - max(stamps) > stale_after:
         return pid, True
+    if not stamps:
+        # No finite stamp: freshness can never expire by stamp, so
+        # bound it by mtime instead of holding forever (M79).
+        try:
+            age = now - os.path.getmtime(lock_path)
+        except OSError:
+            return pid, True
+        if age > stale_after:
+            return pid, True
     if not pid_alive(pid):
         return pid, True
     return pid, False
@@ -2041,7 +2112,13 @@ def renew_lock(lock_path, token, now=None):
             raise LockHeldError(
                 "guardian cycle lock %s lost (token mismatch); "
                 "refusing to continue as a second writer" % lock_path)
-        data["heartbeat_at"] = now
+        # Monotonic (M79): a wall-clock step backwards must not
+        # move the heartbeat backwards -- past the stale bound the
+        # heartbeat is the sole freshness evidence, and a stepped
+        # renew would let a contender steal a live holder's lock.
+        existing = data.get("heartbeat_at")
+        data["heartbeat_at"] = (max(now, float(existing))
+                                if _finite(existing) else now)
         payload = json.dumps(data, sort_keys=True) + "\n"
         fd, tmp = tempfile.mkstemp(dir=directory,
                                    prefix=".guardian-lock-",
