@@ -175,9 +175,14 @@ Safety semantics:
   like the M49/M51 loops.
 - No overlap: the lock is held for the whole run. A second run on
   the same state directory fails loud (exit 4) and writes nothing.
-  A lock whose pid is dead, or older than the stale bound (pid
-  reuse), is reclaimed; an unparsable lock is reclaimed only once
-  it is stale by mtime, so a half-written live lock is never stolen.
+  The holder renews a ``heartbeat_at`` in the lock payload at cycle
+  boundaries and during supervised waits (M78), so a live run that
+  legitimately exceeds the stale bound (waits plus cycle time can
+  pass 25h within the clamps) is never age-reclaimed. A lock whose
+  pid is dead, or whose heartbeat is older than the stale bound
+  (hung holder / pid reuse), is reclaimed; an unparsable lock is
+  reclaimed only once it is stale by mtime, so a half-written live
+  lock is never stolen.
 - Atomic + fail-closed: every stage computes in memory first. Only
   a fully successful cycle persists observations / inventory /
   admission state / snapshot (temp file + ``os.replace`` each,
@@ -251,10 +256,18 @@ MAX_CYCLES = 1000
 MAX_SPAN_S = 86400.0
 DEFAULT_STAGE_TIMEOUT_S = 30.0
 MAX_STAGE_TIMEOUT_S = 3600.0
-# Longer than any clamped run span, so a live holder is never
-# reclaimed; only a dead pid or a lock older than this (pid reuse /
-# crashed holder that never released) is.
+# A lock is reclaimable when its pid is dead or its heartbeat is
+# older than this bound (hung holder / pid reuse / crashed holder
+# that never released). The holder renews the heartbeat at cycle
+# boundaries and during supervised waits (M78), so a live run
+# longer than the bound -- waits plus cycle duration can exceed it
+# within the clamps -- is never age-reclaimed.
 LOCK_STALE_AFTER_S = MAX_SPAN_S + MAX_STAGE_TIMEOUT_S
+# Supervised waits renew the heartbeat at least this often; far
+# below the stale bound, and waits themselves cap at MAX_INTERVAL_S
+# / MAX_BACKOFF_S, so boundary renewal alone would suffice -- the
+# in-wait renewal keeps the heartbeat fresh even if bounds change.
+LOCK_HEARTBEAT_INTERVAL_S = 60.0
 MAX_SUBJECTS = 1000
 MAX_ERROR_LEN = 500
 DEFAULT_BACKOFF_MAX_S = 300.0
@@ -1904,11 +1917,13 @@ def acquire_lock(lock_path, now=None, pid_alive=None,
                  stale_after=LOCK_STALE_AFTER_S):
     """Create the lock or raise LockHeldError; returns the token.
 
-    A lock left by a dead pid, or older than ``stale_after`` seconds,
-    is reclaimed. The whole check/unlink/create section runs under
-    the M76 sidecar mutex and the holder is re-read inside it, so
-    two reclaimers cannot both win and neither can unlink the
-    other's fresh lock.
+    A lock left by a dead pid, or whose heartbeat (newest of
+    ``started_at`` / ``heartbeat_at``) is older than ``stale_after``
+    seconds, is reclaimed; a live holder that keeps renewing its
+    heartbeat (M78) is never age-reclaimed. The whole
+    check/unlink/create section runs under the M76 sidecar mutex
+    and the holder is re-read inside it, so two reclaimers cannot
+    both win and neither can unlink the other's fresh lock.
     """
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
@@ -1917,6 +1932,7 @@ def acquire_lock(lock_path, now=None, pid_alive=None,
     os.makedirs(directory, exist_ok=True)
     token = uuid.uuid4().hex
     payload = json.dumps({"pid": os.getpid(), "started_at": now,
+                          "heartbeat_at": now,
                           "token": token}, sort_keys=True) + "\n"
     with _lock_mutex(lock_path):
         for _attempt in range(3):
@@ -1963,8 +1979,12 @@ def _lock_holder(lock_path, now, pid_alive, stale_after):
             return None, True
         return None, age > stale_after
     pid = data.get("pid")
-    started = data.get("started_at")
-    if _finite(started) and now - float(started) > stale_after:
+    # Freshness is the newest finite stamp: a renewing holder (M78)
+    # stays fresh however old started_at is; a pre-M78 lock file
+    # without heartbeat_at keeps exact started_at semantics.
+    stamps = [float(data[key]) for key in ("started_at", "heartbeat_at")
+              if _finite(data.get(key))]
+    if stamps and now - max(stamps) > stale_after:
         return pid, True
     if not pid_alive(pid):
         return pid, True
@@ -1994,6 +2014,50 @@ def release_lock(lock_path, token):
         # Mutex timeout: leave the lock file; stale reclaim by a
         # later contender is the designed recovery path.
         return
+
+
+def renew_lock(lock_path, token, now=None):
+    """Refresh the holder heartbeat (M78); raise if lock is lost.
+
+    Runs under the M76 sidecar mutex and rewrites the payload
+    (temp + fsync + os.replace) preserving pid/started_at/token.
+    A missing file or token mismatch means the lock was reclaimed
+    or released underneath us: raise LockHeldError so the run
+    fails closed instead of continuing as a second writer.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc).timestamp()
+    directory = os.path.dirname(os.path.abspath(lock_path))
+    with _lock_mutex(lock_path):
+        try:
+            with open(lock_path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as error:
+            raise LockHeldError(
+                "guardian cycle lock %s lost (unreadable: %s); "
+                "refusing to continue unguarded"
+                % (lock_path, error))
+        if not isinstance(data, dict) or data.get("token") != token:
+            raise LockHeldError(
+                "guardian cycle lock %s lost (token mismatch); "
+                "refusing to continue as a second writer" % lock_path)
+        data["heartbeat_at"] = now
+        payload = json.dumps(data, sort_keys=True) + "\n"
+        fd, tmp = tempfile.mkstemp(dir=directory,
+                                   prefix=".guardian-lock-",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, lock_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -2587,6 +2651,10 @@ def run_cycles(state_dir, interval=0.0, max_cycles=1, sleep_fn=None,
                 cycle_now = now_fn()
             else:
                 cycle_now = datetime.now(timezone.utc).timestamp()
+            # M78: renew the lock heartbeat (real wall clock, not
+            # the replay cycle clock) so a long bounded run is
+            # never age-reclaimed; losing the lock fails closed.
+            renew_lock(lock_path, token)
             report = _execute_cycle(state_dir, ctx, cycle_now, index)
             reports.append(report)
             if report["status"] != "ok":
@@ -2655,10 +2723,17 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
             sleep_fn(seconds)
             return
         deadline = time.monotonic() + seconds
+        next_renew = time.monotonic() + LOCK_HEARTBEAT_INTERVAL_S
         while not stop_requested():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
+            if time.monotonic() >= next_renew:
+                # M78: keep the heartbeat fresh through long
+                # interval/backoff waits.
+                renew_lock(lock_path, token)
+                next_renew = (time.monotonic()
+                              + LOCK_HEARTBEAT_INTERVAL_S)
             time.sleep(min(remaining, 0.2))
 
     reports = []
@@ -2692,6 +2767,9 @@ def run_supervised(state_dir, interval=DEFAULT_INTERVAL_S,
                 cycle_now = now_fn()
             else:
                 cycle_now = datetime.now(timezone.utc).timestamp()
+            # M78: boundary heartbeat renewal (real wall clock);
+            # a lost lock raises and fails the run closed.
+            renew_lock(lock_path, token)
             try:
                 report = _execute_cycle(state_dir, ctx, cycle_now,
                                         index)
