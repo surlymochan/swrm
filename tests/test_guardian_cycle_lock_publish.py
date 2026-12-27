@@ -68,10 +68,14 @@ class AtomicPublishTests(PublishBase):
         # ENOSPC during the payload write must not leak an empty
         # lock that then refuses every retry (pre-M79 repro).
         class BadHandle:
+            def __init__(self, fd):
+                self.fd = fd
+
             def __enter__(self):
                 return self
 
             def __exit__(self, *args):
+                os.close(self.fd)  # Windows cannot unlink open files
                 return False
 
             def write(self, text):
@@ -81,11 +85,11 @@ class AtomicPublishTests(PublishBase):
                 pass
 
             def fileno(self):
-                return 1
+                return self.fd
 
         with mock.patch.object(
                 gc.os, "fdopen",
-                lambda fd, mode, encoding=None: BadHandle()):
+                lambda fd, mode, encoding=None: BadHandle(fd)):
             with self.assertRaises(OSError):
                 gc.acquire_lock(self.lock, now=NOW)
         self.assertFalse(os.path.exists(self.lock))
@@ -122,6 +126,7 @@ class AtomicPublishTests(PublishBase):
                     return self
 
                 def __exit__(self, *args):
+                    os.close(fd)  # Windows cannot unlink open files
                     return False
 
                 def write(self, text):
