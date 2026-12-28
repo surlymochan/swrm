@@ -44,6 +44,14 @@ Safety semantics (parent #215, epic #321):
   to ``0`` or ``null`` in policy; disabling never bypasses the hard
   ``down``/``drained`` pause or a manual drain.
 
+- Admission-state durability (M82, #517/#518): the persisted state
+  carries hysteresis, cooldown and budget, so a present-but-corrupt
+  state file (torn write, wrong schema, non-object) fails closed
+  with :class:`AdmissionStateError` and is never overwritten or
+  silently reset to a fresh allow; only a *missing* state file
+  bootstraps. State writes fsync the temp file and its directory,
+  so a power loss cannot tear the state the gate depends on.
+
 Stdlib only, opt-in, bounded input, no network, no LLM. No existing
 subcommand signature, CLI name, bin path, ``OPENSWARM_*`` variable or
 SKILL contract changes.
@@ -371,6 +379,11 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
 
 
 def _atomic_write_json(path, payload):
+    """Temp file + file fsync + os.replace + directory fsync (M82).
+
+    Without the fsyncs a power loss can leave a torn or missing
+    state file behind a rename that looked atomic.
+    """
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".guardian-", suffix=".tmp")
@@ -378,6 +391,8 @@ def _atomic_write_json(path, payload):
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -385,6 +400,14 @@ def _atomic_write_json(path, payload):
         except OSError:
             pass
         raise
+    try:  # make the rename itself durable where supported
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def load_json(path, default=None):
@@ -395,10 +418,72 @@ def load_json(path, default=None):
         return default
 
 
+class AdmissionStateError(ValueError):
+    """Persisted admission state exists but cannot be trusted (M82).
+
+    Raised instead of silently resetting hysteresis/cooldown/budget
+    to a fresh allow; the corrupt file is left byte-identical for
+    operator inspection. Only explicit removal/repair recovers.
+    """
+
+
+class AdmissionInputError(ValueError):
+    """Snapshot/policy input exists-or-not but cannot be read (M82)."""
+
+
+def load_admission_state(path):
+    """Strict state load: missing -> None (bootstrap), corrupt -> raise.
+
+    A torn, unparsable, non-object, wrong-schema or
+    subjects-not-an-object state must not silently reset pauses
+    (same rule guardian_cycle states for its cycle path).
+    """
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise AdmissionStateError(
+            "guardian admission state %r is corrupt or unreadable: %s; "
+            "refusing to reset hysteresis/cooldown/budget -- inspect, "
+            "repair or explicitly remove the file to recover"
+            % (path, error)) from error
+    if not isinstance(data, dict):
+        raise AdmissionStateError(
+            "guardian admission state %r is not a JSON object; refusing "
+            "to reset hysteresis/cooldown/budget" % (path,))
+    if data.get("schema") != SCHEMA_STATE:
+        raise AdmissionStateError(
+            "guardian admission state %r has schema %r, expected %r; "
+            "refusing to reset hysteresis/cooldown/budget"
+            % (path, data.get("schema"), SCHEMA_STATE))
+    if not isinstance(data.get("subjects"), dict):
+        raise AdmissionStateError(
+            "guardian admission state %r has no subjects object; "
+            "refusing to reset hysteresis/cooldown/budget" % (path,))
+    return data
+
+
+def _load_input_json(path, what):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise AdmissionInputError(
+            "guardian %s %r cannot be read: %s" % (what, path, error)
+        ) from error
+    if not isinstance(data, dict):
+        raise AdmissionInputError(
+            "guardian %s %r must contain a JSON object" % (what, path))
+    return data
+
+
 def decide_and_persist(snapshot_path, subject, state_path, policy=None,
                        now=None):
-    snapshot = load_json(snapshot_path, default={})
-    state = load_json(state_path)
+    """Decide and persist; corrupt state raises before any write."""
+    snapshot = _load_input_json(snapshot_path, "snapshot")
+    state = load_admission_state(state_path)
     decision, new_state = decide(snapshot, subject, state=state,
                                  policy=policy, now=now)
     _atomic_write_json(state_path, new_state)
@@ -420,9 +505,17 @@ def main(argv=None):
                      help="epoch seconds override (testing/replay)")
     args = parser.parse_args(argv)
 
-    policy = load_json(args.policy) if args.policy else None
-    decision = decide_and_persist(args.snapshot, args.subject, args.state,
-                                  policy=policy, now=args.now)
+    try:
+        policy = _load_input_json(args.policy, "policy") \
+            if args.policy else None
+        decision = decide_and_persist(args.snapshot, args.subject,
+                                      args.state, policy=policy,
+                                      now=args.now)
+    except (AdmissionStateError, AdmissionInputError) as error:
+        # Fail closed and loud: exit 2 (distinct from allow=0 and
+        # pause_new=3); the corrupt state file is left untouched.
+        print("guardian-admission: %s" % error, file=sys.stderr)
+        return 2
     print(json.dumps(decision, sort_keys=True))
     return 0 if decision["decision"] == "allow" else 3
 

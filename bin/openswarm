@@ -6510,15 +6510,28 @@ def apply_guardian_gate(args):
     state_path = (getattr(args, "guardian_state", None)
                   or os.path.join(DATA, "guardian-admission-state.json"))
     ga = guardian_admission_module()
-    if getattr(args, "dry_run", False):
-        state = ga.load_json(state_path)
-        decision, _new_state = ga.decide(snapshot, subject, state=state,
-                                         policy=policy)
-        record = {**base, **decision, "state": state_path, "dry_run": True}
-    else:
-        decision = ga.decide_and_persist(snapshot_path, subject, state_path,
-                                         policy=policy)
-        record = {**base, **decision, "state": state_path}
+    try:
+        if getattr(args, "dry_run", False):
+            # Strict load even for previews (M82): a corrupt state
+            # must block, never preview as a fresh allow.
+            state = ga.load_admission_state(state_path)
+            decision, _new_state = ga.decide(snapshot, subject,
+                                             state=state, policy=policy)
+            record = {**base, **decision, "state": state_path,
+                      "dry_run": True}
+        else:
+            decision = ga.decide_and_persist(snapshot_path, subject,
+                                             state_path, policy=policy)
+            record = {**base, **decision, "state": state_path}
+    except ga.AdmissionStateError as error:
+        # Fail closed, corrupt bytes untouched for the operator.
+        return {**base, "decision": "error", "action": "blocked",
+                "error_class": "guardian_state_corrupt",
+                "state": state_path, "reason": str(error)}, True
+    except ga.AdmissionInputError as error:
+        return {**base, "decision": "error", "action": "blocked",
+                "error_class": "guardian_snapshot_unreadable",
+                "state": state_path, "reason": str(error)}, True
     blocked = decision["decision"] != "allow"
     record["action"] = "blocked" if blocked else "allowed"
     return record, blocked

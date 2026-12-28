@@ -504,6 +504,8 @@ def _atomic_write_json(path, payload):
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -511,6 +513,14 @@ def _atomic_write_json(path, payload):
         except OSError:
             pass
         raise
+    try:  # make the rename itself durable where supported (M82)
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def main(argv=None):

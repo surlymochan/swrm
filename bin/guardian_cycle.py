@@ -1904,7 +1904,7 @@ def compact_history(path, max_entries, now=None):
 # ---------------------------------------------------------------------------
 
 def atomic_write_json(path, payload):
-    """Temp file in the same directory + os.replace; no half files."""
+    """Temp file + file fsync + os.replace + directory fsync (M82)."""
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".guardian-cycle-",
@@ -1922,6 +1922,14 @@ def atomic_write_json(path, payload):
         except OSError:
             pass
         raise
+    try:  # make the rename itself durable where supported
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def _pid_alive(pid):
@@ -2259,14 +2267,13 @@ def _error_text(error):
 
 
 def _load_admission_state(path):
-    """Strict load: a corrupt state must not silently reset pauses."""
-    if not os.path.exists(path):
-        return None
-    with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
-    if not isinstance(data, dict):
-        raise ValueError("admission state is not a JSON object")
-    return data
+    """Strict load: a corrupt state must not silently reset pauses.
+
+    Delegates to guardian_admission.load_admission_state (M82) so
+    the cycle and dispatch-gate paths share one rule, schema check
+    included; missing -> None, corrupt -> AdmissionStateError.
+    """
+    return admission_mod.load_admission_state(path)
 
 
 def _run_cycle_locked(state_dir, subjects, policy, drains_path, host_id,
