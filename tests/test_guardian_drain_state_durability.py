@@ -199,8 +199,11 @@ class FingerprintDurabilityTest(unittest.TestCase):
 
             with mock.patch.object(gf.os, "fsync", counting_fsync):
                 gf.atomic_write_json(path, {"entries": {}})
-            # Temp-file fsync + directory fsync after replace.
-            self.assertGreaterEqual(len(calls), 2)
+            # Temp-file fsync + directory fsync after replace
+            # (directory fsync is best-effort where the platform
+            # cannot open dirs, e.g. Windows -- M82 precedent).
+            minimum = 1 if os.name == "nt" else 2
+            self.assertGreaterEqual(len(calls), minimum)
             with open(path, encoding="utf-8") as handle:
                 self.assertEqual(json.load(handle), {"entries": {}})
 
