@@ -1148,7 +1148,10 @@ def append_history(path, entry):
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR)
+    # O_BINARY: tail repair does byte-exact lseek/read/truncate;
+    # Windows text mode would translate \n and shift offsets.
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR
+                 | getattr(os, "O_BINARY", 0))
     try:
         size = os.fstat(fd).st_size
         if size:
