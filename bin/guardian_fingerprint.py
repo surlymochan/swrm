@@ -537,7 +537,13 @@ def _finite_number(value):
 
 
 def atomic_write_json(path, payload):
-    """Temp file in the same directory + os.replace; no half files."""
+    """Temp file + file fsync + os.replace + directory fsync (M83).
+
+    Without the directory fsync a power loss can roll back the
+    rename itself, resurrecting the previous registry (re-firing
+    diagnoses) or losing it entirely -- the one atomic writer the
+    M82 durability pass missed.
+    """
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory,
@@ -556,6 +562,14 @@ def atomic_write_json(path, payload):
         except OSError:
             pass
         raise
+    try:  # make the rename itself durable where supported (M83)
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def validate_hook_argv(hook_argv):

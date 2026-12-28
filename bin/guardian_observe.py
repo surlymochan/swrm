@@ -7,6 +7,13 @@ observes: it never mutates admission, never starts recovery, and never
 clears a manual drain. UNKNOWN and stale are first-class states -- an
 expired or unsupported quota is never reported as available capacity.
 
+Manual-drain state (M83, stage 42): only a *missing* drains file
+means "no drains". A present-but-corrupt drains file (unparsable,
+wrong shape, any malformed entry) raises ``DrainStateError`` and is
+never silently dropped or overwritten -- silently clearing a drain
+would report the drained subject ok and let admission allow new
+work onto it. Recovery is explicit: repair or remove the file.
+
 Input observations are plain dicts (JSON), e.g.::
 
     {"kind": "resource", "id": "host-a", "ts": 1730000000,
@@ -267,15 +274,82 @@ def load_snapshot(path):
         return json.load(handle)
 
 
+class DrainStateError(ValueError):
+    """Persisted manual-drain state exists but cannot be trusted (M83).
+
+    Raised instead of silently clearing operator drains (which would
+    report drained subjects ok and let admission allow new work);
+    the corrupt file is left byte-identical for operator inspection.
+    Only explicit removal/repair recovers.
+    """
+
+
+def _valid_drain_key(value):
+    """A ``kind:id`` drain key exactly as persisted, or None.
+
+    Mirrors guardian_inventory's subject-key rule: known kind, and an
+    id with no whitespace, colon or control characters (such ids
+    would make the key ambiguous and could never match a subject).
+    No truncation: an overlong id is malformed, not rewritten into
+    a drain on a subject nobody declared.
+    """
+    if not isinstance(value, str) or ":" not in value:
+        return None
+    kind, _, subject_id = value.partition(":")
+    if kind not in KINDS or not subject_id \
+            or len(subject_id) > MAX_ID_LEN \
+            or subject_id != subject_id.strip():
+        return None
+    for char in subject_id:
+        if char == ":" or char.isspace() or ord(char) < 0x20 \
+                or ord(char) == 0x7F:
+            return None
+    return value
+
+
 def load_drains(path):
+    """Strict drain load: missing -> [] (bootstrap), corrupt -> raise.
+
+    A torn, unparsable, wrong-shape drains file, or one carrying any
+    malformed entry, must not silently clear manual drains (M83;
+    same fail-closed rule M82 set for admission state). The two
+    shapes ever written/read are ``{"drains": ["kind:id", ...]}``
+    and a bare list of keys; anything else present on disk is
+    corruption, not an empty drain set.
+    """
     if not path or not os.path.exists(path):
         return []
-    with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise DrainStateError(
+            "guardian manual-drain state %r is corrupt or unreadable: "
+            "%s; refusing to silently clear manual drains -- inspect, "
+            "repair or explicitly remove the file to recover"
+            % (path, error)) from error
     if isinstance(data, dict):
-        data = data.get("drains", [])
-    return sorted({str(item)[:MAX_ID_LEN + 16] for item in data
-                   if isinstance(item, str) and ":" in item})
+        entries = data.get("drains")
+        if not isinstance(entries, list):
+            raise DrainStateError(
+                "guardian manual-drain state %r has no drains list; "
+                "refusing to silently clear manual drains" % (path,))
+    elif isinstance(data, list):
+        entries = data
+    else:
+        raise DrainStateError(
+            "guardian manual-drain state %r is not an object or list; "
+            "refusing to silently clear manual drains" % (path,))
+    drains = set()
+    for entry in entries:
+        key = _valid_drain_key(entry)
+        if key is None:
+            raise DrainStateError(
+                "guardian manual-drain state %r carries malformed "
+                "drain entry %r; refusing to silently clear manual "
+                "drains" % (path, entry))
+        drains.add(key)
+    return sorted(drains)
 
 
 def save_drains(path, drains):
@@ -297,6 +371,12 @@ def observe_and_persist(observations, snapshot_path, drain_path=None,
 
 
 def set_drain(drain_path, subject_key, clear=False):
+    if _valid_drain_key(subject_key) is None:
+        raise ValueError(
+            "invalid drain subject %r; expected kind:id with kind in "
+            "%s" % (subject_key, list(KINDS)))
+    # Strict load first: a corrupt file raises DrainStateError here
+    # and is never overwritten, so other drains/evidence survive.
     drains = set(load_drains(drain_path))
     if clear:
         drains.discard(subject_key)
@@ -333,6 +413,23 @@ def main(argv=None):
     show.add_argument("--snapshot", required=True)
     args = parser.parse_args(argv)
 
+    try:
+        return _run(args)
+    except DrainStateError as error:
+        # Fail closed (M83): corrupt drain state exits 2 (distinct
+        # from success 0), writes no snapshot, leaves bytes intact.
+        print(json.dumps({"schema": "guardian-observe/1",
+                          "error": str(error)}, sort_keys=True),
+              file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print(json.dumps({"schema": "guardian-observe/1",
+                          "error": str(error)}, sort_keys=True),
+              file=sys.stderr)
+        return 2
+
+
+def _run(args):
     if args.command == "observe":
         with open(args.input, encoding="utf-8") as handle:
             payload = json.load(handle)
