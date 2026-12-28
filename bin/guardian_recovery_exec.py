@@ -158,6 +158,26 @@ Hard guardrails:
   (Windows has no process groups in stdlib: the hook gets
   a new process group and timeout terminates the hook
   itself; tree reclamation there is best-effort.)
+- Torn-tail recovery (M81): a crash can tear the final ledger
+  append (partial line, no newline). Exactly that one
+  unterminated, unparsable final line is dropped and counted
+  (``torn_tail_dropped``) instead of bricking every later
+  execution, compaction and audit; a valid unterminated final
+  row is accepted. Dropping it cannot weaken safety: appends
+  are write-ahead, so the torn row never took effect -- a torn
+  ``plan_consumed`` marker means no hook ran yet, a torn
+  ``action_started`` means its hook did not start (the intact
+  marker still blocks replay), and a torn result row leaves
+  the intact started row carrying cooldown and the audit
+  orphan. Decisions over the intact prefix are therefore
+  identical. Appends repair the tail first under the M64 lock
+  (truncate torn, seal valid) and write each batch as one
+  binary write + fsync; compaction drops the torn tail and
+  records the cumulative count on the checkpoint (only when
+  > 0). Newline-terminated corruption anywhere, including the
+  last line, and mid-ledger corruption still fail closed with
+  zero hooks: a complete corrupt line is tampering or disk
+  damage, not a crash tear.
 
 Stdlib only, no network, no LLM. No existing subcommand signature,
 CLI name, bin path, ``OPENSWARM_*`` variable or SKILL contract
@@ -411,7 +431,7 @@ def plan_fingerprint(plan):
 
 
 def _ledger_state(ledger_path, cooldown_s=None):
-    """(action fingerprint -> latest executed_at, consumed plan fps).
+    """(latest executed_at by fingerprint, consumed fps, torn).
 
     A corrupt line (non-JSON or non-object) raises ``ValueError``:
     if the ledger cannot be read back whole, "not consumed" cannot
@@ -422,11 +442,14 @@ def _ledger_state(ledger_path, cooldown_s=None):
     action whose executor crashed mid-hook is still cooling down.
     An M73 ``ledger_checkpoint`` row contributes its pruned
     prefix's consumed set and cooldown map exactly; a malformed
-    checkpoint fails closed the same way.
+    checkpoint fails closed the same way. The one exception is
+    the M81 torn final line: write-ahead append order proves it
+    never took effect, so it is dropped and counted in ``torn``
+    and the intact prefix decides exactly as before.
     """
     latest = {}
     consumed = set()
-    entries, _blank = _read_ledger_entries(ledger_path)
+    entries, _blank, torn = _read_ledger_entries(ledger_path)
     for entry in entries:
         if entry.get("result") == CHECKPOINT_RESULT:
             seed = _checkpoint_seed(entry)
@@ -454,16 +477,92 @@ def _ledger_state(ledger_path, cooldown_s=None):
                 and not isinstance(ts, bool):
             if fingerprint not in latest or ts > latest[fingerprint]:
                 latest[fingerprint] = float(ts)
-    return latest, consumed
+    return latest, consumed, torn
+
+
+def _parse_ledger_line(raw, ledger_path, lineno):
+    """One terminated ledger line (bytes) -> entry dict, or raise."""
+    try:
+        entry = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise ValueError(
+            "recovery ledger %s line %d is corrupt (not "
+            "JSON); failing closed, nothing executes"
+            % (ledger_path, lineno))
+    if not isinstance(entry, dict):
+        raise ValueError(
+            "recovery ledger %s line %d is corrupt (not a "
+            "JSON object); failing closed, nothing executes"
+            % (ledger_path, lineno))
+    return entry
+
+
+def _ledger_tail(fd, size):
+    """(offset, tail bytes) of the unterminated final segment.
+
+    Scans backwards in growing chunks so repairing a torn tail
+    on a huge ledger (or a huge checkpoint row) stays cheap.
+    ``tail`` is empty when the file ends with a newline.
+    """
+    chunk = 65536
+    while True:
+        start = max(0, size - chunk)
+        os.lseek(fd, start, os.SEEK_SET)
+        data = b""
+        while len(data) < size - start:
+            piece = os.read(fd, size - start - len(data))
+            if not piece:
+                break
+            data += piece
+        cut = data.rfind(b"\n")
+        if cut >= 0:
+            return start + cut + 1, data[cut + 1:]
+        if start == 0:
+            return 0, data
+        chunk *= 4
+
 
 def _append_ledger_rows(ledger_path, rows):
+    """Append rows as one binary write + fsync; return torn count.
+
+    Caller must hold the M64 ledger lock. Torn-tail repair
+    (M81): appending onto a crash-torn partial line would seal
+    a permanently corrupt merged line, so an unterminated tail
+    is first truncated back to the last newline when it does
+    not parse as an entry, or sealed with the missing newline
+    when it does. The whole batch is one ``os.write`` (looped
+    only on short writes), so a crash can tear at most the
+    final line, which the read path then drops.
+    """
     parent = os.path.dirname(os.path.abspath(ledger_path))
     os.makedirs(parent, exist_ok=True)
-    with open(ledger_path, "a", encoding="utf-8") as handle:
-        for record in rows:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    payload = "".join(
+        json.dumps(record, sort_keys=True) + "\n"
+        for record in rows).encode("utf-8")
+    # O_BINARY: tail repair does byte-exact lseek/read/truncate;
+    # Windows text mode would translate \n and shift offsets.
+    fd = os.open(ledger_path, os.O_CREAT | os.O_APPEND | os.O_RDWR
+                 | getattr(os, "O_BINARY", 0))
+    torn = 0
+    try:
+        size = os.fstat(fd).st_size
+        if size:
+            offset, tail = _ledger_tail(fd, size)
+            if tail.strip():
+                try:
+                    _parse_ledger_line(tail.strip(), ledger_path, 0)
+                except ValueError:
+                    os.ftruncate(fd, offset)
+                    torn = 1
+                else:
+                    os.write(fd, b"\n")
+        written = os.write(fd, payload)
+        while written < len(payload):  # short write: finish it
+            written += os.write(fd, payload[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return torn
 
 # ---------------------------------------------------------------------------
 # Bounded ledger retention (M73, #473): exact safety checkpoint
@@ -532,7 +631,8 @@ def _empty_seed():
             "expired_cooldown_fingerprints": 0,
             "expired_orphans": 0, "expired_anomalies": 0,
             "expired_legacy_results": 0, "expired_plan_refs": 0,
-            "expired_plan_ref_counts": {}}
+            "expired_plan_ref_counts": {},
+            "torn_tail_dropped": 0}
 
 
 def _row_ref(entry, line, with_argv=False):
@@ -609,6 +709,11 @@ def _checkpoint_seed(entry):
     if "expired_plan_ref_counts" in entry:
         seed["expired_plan_ref_counts"] = \
             count_map("expired_plan_ref_counts")
+    # M81 field is optional: a pre-M81 checkpoint has none and
+    # reads exactly as before. Present-but-malformed fails
+    # closed like every other checkpoint field.
+    if "torn_tail_dropped" in entry:
+        seed["torn_tail_dropped"] = count("torn_tail_dropped")
     if "cooldown_horizon_s" in entry:
         horizon = entry.get("cooldown_horizon_s")
         if horizon is not None and (
@@ -693,6 +798,7 @@ def _merge_seeds(seeds):
             merged["first_started_at"] = seed["first_started_at"]
         if seed["last_executed_at"] is not None:
             merged["last_executed_at"] = seed["last_executed_at"]
+        merged["torn_tail_dropped"] += seed["torn_tail_dropped"]
         merged["expired_consumed_plans"] += \
             seed["expired_consumed_plans"]
         merged["expired_plans"] += seed["expired_plans"]
@@ -717,7 +823,7 @@ def _merge_seeds(seeds):
 
 
 def _seed_from_prefix(entries, blank_lines, now,
-                      state_horizon_s=None):
+                      state_horizon_s=None, torn_tail_dropped=0):
     """Exact seed for a pruned prefix (M73).
 
     ``entries`` are parsed rows in ledger order carrying
@@ -739,6 +845,9 @@ def _seed_from_prefix(entries, blank_lines, now,
         else:
             plain.append(entry)
     seed = _merge_seeds(seeds)
+    # M81: a torn tail dropped by this compaction joins the
+    # cumulative count earlier checkpoints recorded.
+    seed["torn_tail_dropped"] += torn_tail_dropped
     seed["blank_lines"] += blank_lines
     seed["pruned_rows"] += len(plain)
 
@@ -982,41 +1091,58 @@ def _checkpoint_row(seed, now):
             "expired_plan_refs": seed["expired_plan_refs"],
             "expired_plan_ref_counts":
                 seed["expired_plan_ref_counts"]})
+    # M81 field rides along only once a torn tail was dropped,
+    # so a tear-free checkpoint is byte-shaped as before.
+    if seed["torn_tail_dropped"]:
+        row["torn_tail_dropped"] = seed["torn_tail_dropped"]
     return row
 
 
 def _read_ledger_entries(ledger_path):
-    """(entries, blank_lines); strict, corrupt fails closed.
+    """(entries, blank_lines, torn_tail_dropped); strict.
 
     Entries carry physical ``_line`` numbers. A missing file
-    is an empty ledger.
+    is an empty ledger. Corruption raises -- with one
+    exception (M81): a torn final line (unterminated and
+    unparsable / non-object / torn UTF-8) is the expected
+    artifact of a crashed write-ahead append and never took
+    effect, so it is dropped and counted instead of bricking
+    every later execution and compaction. A valid
+    unterminated final row is accepted. Newline-terminated
+    corruption anywhere, including the last line, still
+    raises: a complete corrupt line is tampering or disk
+    damage, not a crash tear.
     """
     entries = []
     blank = 0
     if not ledger_path or not os.path.exists(ledger_path):
-        return entries, blank
-    with open(ledger_path, encoding="utf-8") as handle:
-        for lineno, line in enumerate(handle, 1):
-            line = line.strip()
-            if not line:
-                blank += 1
-                continue
+        return entries, blank, 0
+    with open(ledger_path, "rb") as handle:
+        raw = handle.read()
+    if not raw:
+        return entries, blank, 0
+    terminated = raw.endswith(b"\n")
+    lines = raw.split(b"\n")
+    if terminated:
+        lines.pop()  # split artifact after the final newline
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped:
+            blank += 1
+            continue
+        if lineno == len(lines) and not terminated:
             try:
-                entry = json.loads(line)
+                entry = _parse_ledger_line(
+                    stripped, ledger_path, lineno)
             except ValueError:
-                raise ValueError(
-                    "recovery ledger %s line %d is corrupt (not "
-                    "JSON); failing closed, nothing executes"
-                    % (ledger_path, lineno))
-            if not isinstance(entry, dict):
-                raise ValueError(
-                    "recovery ledger %s line %d is corrupt (not a "
-                    "JSON object); failing closed, nothing executes"
-                    % (ledger_path, lineno))
-            entry = dict(entry)
-            entry["_line"] = lineno
-            entries.append(entry)
-    return entries, blank
+                return entries, blank, 1
+        else:
+            entry = _parse_ledger_line(
+                stripped, ledger_path, lineno)
+        entry = dict(entry)
+        entry["_line"] = lineno
+        entries.append(entry)
+    return entries, blank, 0
 
 
 def _logical_lines(entries):
@@ -1048,15 +1174,18 @@ def compact_ledger(ledger_path, max_entries, now=None,
     written, so a damaged ledger is never destroyed by
     retention. The rewrite is temp + fsync + os.replace in
     the same directory, so a crash leaves the old or the
-    new ledger, never a half file.
+    new ledger, never a half file. A torn final line (M81)
+    is dropped by the rewrite and recorded cumulatively on
+    the checkpoint; terminated corruption still raises with
+    the file untouched.
     """
     validate_ledger_max_entries(max_entries)
     state_horizon_s = validate_ledger_state_horizon(
         state_horizon_s)
     if now is None:
         now = time.time()
-    entries, blank = _read_ledger_entries(ledger_path)
-    physical_before = len(entries) + blank
+    entries, blank, torn = _read_ledger_entries(ledger_path)
+    physical_before = len(entries) + blank + torn
     info = {"max_entries": max_entries,
             "physical_before": physical_before,
             "physical_after": physical_before,
@@ -1066,7 +1195,9 @@ def compact_ledger(ledger_path, max_entries, now=None,
             "expired_cooldown_fingerprints": 0,
             "expired_orphans": 0, "expired_anomalies": 0,
             "expired_legacy_results": 0,
-            "expired_plan_refs": 0}
+            "expired_plan_refs": 0,
+            "torn_tail_present": torn,
+            "torn_tail_dropped": 0}
     for entry in entries:
         if entry.get("result") == CHECKPOINT_RESULT:
             seed = _checkpoint_seed(entry)
@@ -1087,7 +1218,8 @@ def compact_ledger(ledger_path, max_entries, now=None,
     # Blank lines are dropped by the rewrite; their logical
     # count is preserved in the checkpoint.
     seed = _seed_from_prefix(prefix, blank, now,
-                             state_horizon_s=state_horizon_s)
+                             state_horizon_s=state_horizon_s,
+                             torn_tail_dropped=torn)
     checkpoint = _checkpoint_row(seed, now)
     directory = os.path.dirname(os.path.abspath(ledger_path))
     os.makedirs(directory, exist_ok=True)
@@ -1121,6 +1253,7 @@ def compact_ledger(ledger_path, max_entries, now=None,
     except OSError:
         pass
     info.update({
+        "torn_tail_dropped": torn,
         "physical_after": 1 + len(tail),
         "pruned_rows": seed["pruned_rows"],
         "compacted": True,
@@ -1386,6 +1519,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         raise ValueError(
             "execution requires a recovery ledger path (--ledger); "
             "use --dry-run to validate without executing")
+    torn_tail_dropped = 0
+
     def decide():
         """Read ledger state and decide every action (no hooks).
 
@@ -1396,7 +1531,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         record in plan order; queue holds (record, hook, argv) for
         actions that will really run (empty on dry-run).
         """
-        prior, consumed = _ledger_state(
+        nonlocal torn_tail_dropped
+        prior, consumed, torn_tail_dropped = _ledger_state(
             ledger_path, cooldown_s=bounds["cooldown_s"])
         stale_reason = _plan_freshness_rejection(plan, bounds, now)
         replay_reason = None
@@ -1541,7 +1677,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         record["executed_at"] = time.time()
         try:
             with ledger_lock(ledger_path, lock_timeout):
-                _append_ledger_rows(ledger_path, [{
+                torn_tail_dropped += _append_ledger_rows(
+                    ledger_path, [{
                     "schema": LEDGER_SCHEMA,
                     "action": record["action"],
                     "fingerprint": record["fingerprint"],
@@ -1604,7 +1741,8 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
         # would break the audit chain.
         try:
             with ledger_lock(ledger_path, lock_timeout):
-                _append_ledger_rows(ledger_path, [record])
+                torn_tail_dropped += _append_ledger_rows(
+                    ledger_path, [record])
         except (LedgerLockTimeout, OSError) as error:
             raise LedgerLockTimeout(
                 "%s; hooks already ran and plan consumption is "
@@ -1670,6 +1808,17 @@ def execute_plan(plan, policy=None, ledger_path=None, dry_run=False,
                "results": results, "counts": counts}
     if retention is not None:
         outcome["ledger_retention"] = retention
+    # M81: surface a dropped/repaired torn tail only when one
+    # was present, so clean-ledger outcomes are shape-identical.
+    # A start-compaction that dropped the stock tail counts too
+    # (the decision snapshot then reads the healed ledger).
+    torn_total = torn_tail_dropped
+    if retention_start is not None \
+            and retention_start["compacted"]:
+        torn_total = max(
+            torn_total, retention_start["torn_tail_dropped"])
+    if torn_total:
+        outcome["ledger_torn_tail_dropped"] = torn_total
     return outcome
 
 

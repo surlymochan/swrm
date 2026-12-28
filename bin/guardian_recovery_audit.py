@@ -18,8 +18,14 @@ This tool is that read-only reconciliation:
 
 - Parses the whole ledger; corrupt lines (non-JSON / non-object)
   are collected with line numbers and parsing continues, so one
-  torn line does not hide the state of every other row. The
-  executor's own fail-closed behaviour is unchanged.
+  bad line does not hide the state of every other row. The one
+  exception is the M81 torn final line (unterminated,
+  unparsable): the expected artifact of a crashed write-ahead
+  append, dropped and counted as ``counts.torn_tail_dropped``
+  (live tail plus any checkpoint cumulative, surfaced only
+  when present) instead of reported corrupt forever; an orphan
+  left by a torn result row remains a finding. Terminated or
+  mid-ledger corruption is still collected as corrupt.
 - Pairs ``action_started`` rows with result rows
   (``executed`` / ``failed`` / ``timeout``) FIFO by
   ``(plan_fingerprint, fingerprint)``; unmatched started rows are
@@ -89,35 +95,55 @@ def _is_number(value):
 
 
 def _parse_ledger(ledger_path):
-    """(rows, corrupt, blank_lines); rows carry ``_line`` numbers.
+    """(rows, corrupt, blank_lines, torn_tail_dropped).
 
-    Corrupt lines are collected, never raised: reporting the rest
-    of the ledger is the point of the audit (the executor still
-    fails closed on the same file).
+    Rows carry ``_line`` numbers. Corrupt lines are collected,
+    never raised: reporting the rest of the ledger is the point
+    of the audit (the executor still fails closed on the same
+    file). The M81 torn final line is not corrupt: it is
+    dropped and counted, matching the executor's read path.
     """
     rows = []
     corrupt = []
     blank = 0
-    with open(ledger_path, encoding="utf-8") as handle:
-        for lineno, raw in enumerate(handle, 1):
-            line = raw.strip()
-            if not line:
-                blank += 1
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                corrupt.append({"line": lineno, "kind": "not_json",
-                                "preview": line[:PREVIEW_CHARS]})
-                continue
-            if not isinstance(entry, dict):
-                corrupt.append({"line": lineno, "kind": "not_object",
-                                "preview": line[:PREVIEW_CHARS]})
-                continue
-            entry = dict(entry)
-            entry["_line"] = lineno
-            rows.append(entry)
-    return rows, corrupt, blank
+    torn = 0
+    with open(ledger_path, "rb") as handle:
+        raw = handle.read()
+    if not raw:
+        return rows, corrupt, blank, torn
+    terminated = raw.endswith(b"\n")
+    lines = raw.split(b"\n")
+    if terminated:
+        lines.pop()  # split artifact after the final newline
+    for lineno, raw_line in enumerate(lines, 1):
+        line = raw_line.strip()
+        if not line:
+            blank += 1
+            continue
+        try:
+            entry = json.loads(line.decode("utf-8"))
+        except ValueError:
+            if lineno == len(lines) and not terminated:
+                torn = 1
+            else:
+                corrupt.append({
+                    "line": lineno, "kind": "not_json",
+                    "preview": line.decode(
+                        "utf-8", "replace")[:PREVIEW_CHARS]})
+            continue
+        if not isinstance(entry, dict):
+            if lineno == len(lines) and not terminated:
+                torn = 1
+            else:
+                corrupt.append({
+                    "line": lineno, "kind": "not_object",
+                    "preview": line.decode(
+                        "utf-8", "replace")[:PREVIEW_CHARS]})
+            continue
+        entry = dict(entry)
+        entry["_line"] = lineno
+        rows.append(entry)
+    return rows, corrupt, blank, torn
 
 
 def _row_ref(row):
@@ -129,7 +155,7 @@ def _row_ref(row):
 
 
 def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
-               plan=None):
+               plan=None, torn_tail_dropped=0):
     """Reconcile parsed ledger rows. Pure; no I/O.
 
     M73 ``ledger_checkpoint`` rows merge their pruned-prefix
@@ -317,6 +343,11 @@ def audit_rows(rows, corrupt, blank_lines, now, cooldown_s=None,
         if seed["expired_legacy_results"]:
             report_counts["legacy_results"] += \
                 seed["expired_legacy_results"]
+    # M81: live torn tail plus checkpoint cumulative, surfaced
+    # only when present so clean reports are shape-identical.
+    torn_total = seed["torn_tail_dropped"] + torn_tail_dropped
+    if torn_total:
+        report_counts["torn_tail_dropped"] = torn_total
     report = {
         "schema": SCHEMA,
         "generated_at": now,
@@ -440,9 +471,10 @@ def audit_ledger(ledger_path, now=None, cooldown_s=None, plan=None,
         report["ledger_exists"] = False
         return report
     with executor.ledger_lock(ledger_path, lock_timeout_seconds):
-        rows, corrupt, blank = _parse_ledger(ledger_path)
+        rows, corrupt, blank, torn = _parse_ledger(ledger_path)
     report = audit_rows(rows, corrupt, blank, now,
-                        cooldown_s=cooldown_s, plan=plan)
+                        cooldown_s=cooldown_s, plan=plan,
+                        torn_tail_dropped=torn)
     report["ledger"] = ledger_path
     report["ledger_exists"] = True
     return report
