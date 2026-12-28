@@ -1090,6 +1090,44 @@ def _load_recovery_json(path, what):
 # History ledger (M54): append-only jsonl, one line per cycle
 # ---------------------------------------------------------------------------
 
+def _history_tail(fd, size):
+    """(offset_after_last_newline, tail_bytes) for an open ledger.
+
+    Reads backwards in growing chunks so repairing a torn tail
+    stays O(tail), not O(ledger), on the unbounded default path.
+    """
+    chunk = 65536
+    while True:
+        start = max(0, size - chunk)
+        os.lseek(fd, start, os.SEEK_SET)
+        data = b""
+        while len(data) < size - start:
+            piece = os.read(fd, size - start - len(data))
+            if not piece:
+                break
+            data += piece
+        cut = data.rfind(b"\n")
+        if cut >= 0:
+            return start + cut + 1, data[cut + 1:]
+        if start == 0:
+            return 0, data
+        chunk *= 4
+
+
+def _parse_history_line(raw, number):
+    """One terminated ledger line -> entry dict, or raise."""
+    try:
+        entry = json.loads(raw.decode("utf-8"))
+    except ValueError as error:
+        raise ValueError(
+            "history ledger line %d is not JSON: %s"
+            % (number, error))
+    if not isinstance(entry, dict):
+        raise ValueError(
+            "history ledger line %d is not a JSON object" % number)
+    return entry
+
+
 def append_history(path, entry):
     """Atomically append one JSON line (O_APPEND + fsync).
 
@@ -1098,12 +1136,30 @@ def append_history(path, entry):
     holds the cycle lock, so appends here are already serialized.
     A write failure raises: a supervisor that cannot keep its
     ledger must fail loud, not run unrecorded.
+
+    Torn-tail repair (M80): a crash can still tear the final
+    append (partial line, no newline). Appending onto it would
+    seal a permanently corrupt merged line, so before writing,
+    an unterminated tail is truncated back to the last newline
+    when it does not parse as an entry, or sealed with the
+    missing newline when it does. Repair assumes the same lock
+    serialization as the append itself.
     """
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY)
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR)
     try:
+        size = os.fstat(fd).st_size
+        if size:
+            offset, tail = _history_tail(fd, size)
+            if tail.strip():
+                try:
+                    _parse_history_line(tail.strip(), 0)
+                except ValueError:
+                    os.ftruncate(fd, offset)
+                else:
+                    os.write(fd, b"\n")
         written = os.write(fd, line)
         while written < len(line):  # short write: finish the line
             written += os.write(fd, line[written:])
@@ -1112,28 +1168,51 @@ def append_history(path, entry):
         os.close(fd)
 
 
-def read_history(path):
-    """Ledger entries in order; missing file is empty, corrupt raises."""
+def _scan_history(path):
+    """(entries, torn_tail_dropped) for the ledger at ``path``.
+
+    Missing file is empty. Corruption raises -- with one
+    exception (M80): a torn final line (unterminated and
+    unparsable / non-object) is the expected artifact of a
+    crashed append, so it is dropped and counted instead of
+    bricking every later read, compaction and supervised
+    restart. A valid unterminated final entry is accepted.
+    Newline-terminated corruption anywhere, including the last
+    line, still raises: a complete corrupt line is tampering
+    or disk damage, not a crash tear.
+    """
     if not os.path.exists(path):
-        return []
+        return [], 0
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if not raw:
+        return [], 0
+    terminated = raw.endswith(b"\n")
+    lines = raw.split(b"\n")
+    if terminated:
+        lines.pop()  # split artifact after the final newline
     entries = []
-    with open(path, encoding="utf-8") as handle:
-        for number, line in enumerate(handle, 1):
-            line = line.strip()
-            if not line:
-                continue
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if number == len(lines) and not terminated:
             try:
-                entry = json.loads(line)
-            except ValueError as error:
-                raise ValueError(
-                    "history ledger line %d is not JSON: %s"
-                    % (number, error))
-            if not isinstance(entry, dict):
-                raise ValueError(
-                    "history ledger line %d is not a JSON object"
-                    % number)
-            entries.append(entry)
-    return entries
+                entries.append(_parse_history_line(stripped, number))
+            except ValueError:
+                return entries, 1
+            continue
+        entries.append(_parse_history_line(stripped, number))
+    return entries, 0
+
+
+def read_history(path):
+    """Ledger entries in order; missing file is empty, corrupt raises.
+
+    A torn final line from a crashed append is dropped (M80);
+    see :func:`_scan_history` for the exact boundary.
+    """
+    return _scan_history(path)[0]
 
 
 # Fingerprint count keys recorded per supervised cycle (M60): the
@@ -1722,7 +1801,29 @@ def summarize_history(entries):
     merged = _merge_summary(base, tail, base_distinct,
                             _distinct_fingerprints(rest))
     merged["history_pruned_entries"] = pruned
+    torn = sum(count for count in
+               (_clean_count(c.get("torn_tail_dropped"))
+                for c in checkpoints) if count)
+    if torn:
+        # M80: torn tails dropped by past compactions stay
+        # visible; absent when none, shape unchanged.
+        merged["torn_tail_dropped"] = torn
     return merged
+
+
+def _history_summary(path):
+    """Summary of the ledger at ``path`` (M80 torn-tail aware).
+
+    A torn final line is dropped from the aggregate and
+    surfaced as ``torn_tail_dropped``; a clean ledger's summary
+    is byte-identical to the pre-M80 shape.
+    """
+    entries, torn_tail_dropped = _scan_history(path)
+    summary = summarize_history(entries)
+    if torn_tail_dropped:
+        summary["torn_tail_dropped"] = (
+            summary.get("torn_tail_dropped", 0) + torn_tail_dropped)
+    return summary
 
 
 def compact_history(path, max_entries, now=None):
@@ -1735,13 +1836,18 @@ def compact_history(path, max_entries, now=None):
     must hold the supervisor lock (appends are serialized there).
     """
     validate_history_max_entries(max_entries)
-    entries = read_history(path)
+    entries, torn_tail_dropped = _scan_history(path)
     if len(entries) <= max_entries:
         return len(entries)
     keep = max_entries - 1
     pruned, tail = entries[:-keep], entries[-keep:]
     summary = summarize_history(pruned)
     summary.pop("history_pruned_entries", None)
+    # Carry forward torn tails dropped by earlier compactions
+    # (recorded in the pruned checkpoint's summary) so the new
+    # checkpoint's count stays cumulative (M80).
+    carried = _clean_count(summary.pop("torn_tail_dropped", None))
+    torn_tail_dropped += carried or 0
     distinct = set()
     for entry in pruned:
         if _is_checkpoint(entry):
@@ -1756,6 +1862,10 @@ def compact_history(path, max_entries, now=None):
         "distinct_findings_fingerprints": sorted(distinct),
         "compacted_at": now,
     }
+    if torn_tail_dropped:
+        # M80: the torn tail compaction dropped stays visible;
+        # absent on a clean ledger so the shape is unchanged.
+        checkpoint["torn_tail_dropped"] = torn_tail_dropped
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory,
@@ -3347,7 +3457,7 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         history_path = args.history_file or os.path.join(
             args.state_dir, HISTORY_NAME)
         try:
-            summary = summarize_history(read_history(history_path))
+            summary = _history_summary(history_path)
         except (OSError, ValueError) as error:
             print("guardian_cycle: %s" % error, file=sys.stderr)
             return 2
@@ -3519,8 +3629,8 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                         pass
             history_path = args.history_file or os.path.join(
                 args.state_dir, HISTORY_NAME)
-            result["history_summary"] = summarize_history(
-                read_history(history_path))
+            result["history_summary"] = _history_summary(
+                history_path)
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] in ("ok", "stopped") else 1
         reports = run_cycles(args.state_dir, interval=interval,
