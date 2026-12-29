@@ -52,6 +52,19 @@ Safety semantics (parent #215, epic #321):
   bootstraps. State writes fsync the temp file and its directory,
   so a power loss cannot tear the state the gate depends on.
 
+- Snapshot semantic integrity (M84, #527/#528): the snapshot is
+  decided from, so its semantics are validated, not trusted. A
+  matching subject entry whose state is missing or not exactly one
+  of the six observe states, duplicate entries for the decided
+  subject, a present-but-malformed ``drains`` field, or a
+  ``subjects`` field that is not a list fails closed: ``pause_new``
+  immediately, with no hysteresis wait, no policy allow-with-warning
+  and no budget hold. The snapshot ``drains`` list is authoritative:
+  a listed subject pauses as ``drained`` even if its entry still
+  says ``ok``. A genuinely absent subject keeps the unknown +
+  hysteresis semantics above, and an absent ``drains`` field keeps
+  the legacy no-drains reading.
+
 Stdlib only, opt-in, bounded input, no network, no LLM. No existing
 subcommand signature, CLI name, bin path, ``OPENSWARM_*`` variable or
 SKILL contract changes.
@@ -72,6 +85,9 @@ MAX_SUBJECT_LEN = 200
 
 HARD_PAUSE_STATES = ("down", "drained")
 SOFT_STATES = ("degraded", "unknown", "stale")
+# Every state guardian_observe can persist (M84). Anything else in a
+# snapshot entry is semantic corruption, never a state to hold allow on.
+KNOWN_STATES = ("ok",) + HARD_PAUSE_STATES + SOFT_STATES
 
 DEFAULT_POLICY = {
     # Soft states that pause new assignments. Hard states always pause
@@ -179,19 +195,67 @@ def _freshness(snapshot, pol, now):
 
 
 def _subject_entry(snapshot, subject):
-    """Find ``kind:id`` in a snapshot; return (entry, state)."""
-    subjects = snapshot.get("subjects") if isinstance(snapshot, dict) else None
-    if isinstance(subjects, list):
-        for entry in subjects[:MAX_SUBJECTS]:
-            if not isinstance(entry, dict):
-                continue
-            key = "%s:%s" % (entry.get("kind"), entry.get("id"))
-            if key == subject:
-                return entry, str(entry.get("state") or "unknown")
-    drains = snapshot.get("drains") if isinstance(snapshot, dict) else None
-    if isinstance(drains, list) and subject in drains:
-        return None, "drained"
-    return None, "unknown"
+    """Find ``kind:id`` in a snapshot; return (entry, state, problem).
+
+    ``problem`` is None for a semantically valid reading. Otherwise it
+    names the corruption (M84) and the caller fails closed with an
+    immediate pause: a state outside the six observe states, duplicate
+    entries for the subject, malformed ``subjects``/``drains`` shapes,
+    or a matching entry with non-string kind/id must never hold an
+    ``allow`` the way an unrecognised state string once did (neither
+    hard, soft-bad nor good, so the current decision stood). The
+    snapshot ``drains`` list is authoritative over the entry state: a
+    listed subject is ``drained`` even if its entry still says ``ok``.
+    """
+    if not isinstance(snapshot, dict):
+        return None, "unknown", "snapshot is not a JSON object"
+    drains = snapshot.get("drains")
+    drained = False
+    if drains is not None:
+        if not isinstance(drains, list) or any(
+                not isinstance(item, str) for item in drains):
+            return None, "unknown", (
+                "snapshot drains field is malformed (not a list of "
+                "kind:id strings); refusing to guess drain state")
+        drained = subject in drains
+    subjects = snapshot.get("subjects")
+    if not isinstance(subjects, list):
+        if drained:
+            return None, "drained", None
+        return None, "unknown", (
+            "snapshot subjects field is not a list; not a "
+            "guardian-observe snapshot")
+    matches = []
+    for entry in subjects[:MAX_SUBJECTS]:
+        if not isinstance(entry, dict):
+            continue
+        kind, subject_id = entry.get("kind"), entry.get("id")
+        if isinstance(kind, str) and isinstance(subject_id, str):
+            if "%s:%s" % (kind, subject_id) == subject:
+                matches.append(entry)
+        elif "%s:%s" % (kind, subject_id) == subject:
+            return None, "unknown", (
+                "snapshot entry for %s has non-string kind/id (%r/%r); "
+                "refusing to trust it" % (subject, kind, subject_id))
+    if len(matches) > 1:
+        return None, "unknown", (
+            "snapshot carries %d duplicate entries for %s; refusing "
+            "to pick one" % (len(matches), subject))
+    if not matches:
+        return None, ("drained" if drained else "unknown"), None
+    entry = matches[0]
+    state = entry.get("state")
+    if state not in KNOWN_STATES:
+        return entry, "unknown", (
+            "snapshot entry for %s has malformed state %r (expected "
+            "one of %s); treating as unknown and failing closed"
+            % (subject, state, "/".join(KNOWN_STATES)))
+    if drained and state not in HARD_PAUSE_STATES:
+        # Drain recorded after the entry was computed: the drains
+        # list wins over ok/soft states. A hard entry state (down)
+        # keeps its own label; both pause immediately either way.
+        return entry, "drained", None
+    return entry, state, None
 
 
 def _fresh_entry():
@@ -232,7 +296,7 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
     generated_at = snapshot.get("generated_at") if isinstance(snapshot, dict) else None
     freshness, snapshot_age = _freshness(snapshot, pol, now)
     fresh_enough = freshness in ("fresh", "disabled")
-    snap_entry, snap_state = _subject_entry(snapshot, subject)
+    snap_entry, snap_state, snap_problem = _subject_entry(snapshot, subject)
     # Idempotency: same snapshot re-decided returns the stored decision
     # without recounting hysteresis or budget -- but only while the
     # snapshot is still fresh (or the gate is disabled), or when the
@@ -243,6 +307,7 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
     if entry.get("last_snapshot_at") == generated_at \
             and isinstance(last, dict):
         if (fresh_enough and generated_at is not None
+                and snap_problem is None
                 and last.get("snapshot_freshness") in ("fresh", "disabled")
                 and last.get("snapshot_state") == snap_state):
             # Same stamp but a changed subject state (coarse clocks
@@ -258,12 +323,20 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
             return last, state
 
     reasons = []
+    if snap_problem is not None:
+        reasons.append("snapshot_corrupt: %s" % snap_problem)
     if snap_entry is None:
-        reasons.append("subject not in snapshot; treated as %s" % snap_state)
-    elif snap_entry.get("reasons"):
+        if snap_problem is None:
+            reasons.append(
+                "subject not in snapshot; treated as %s" % snap_state)
+    elif isinstance(snap_entry.get("reasons"), list):
         reasons.extend(str(r)[:200] for r in snap_entry["reasons"][:5])
 
     hard = snap_state in HARD_PAUSE_STATES
+    # Semantically corrupt snapshot evidence fails closed the same
+    # way (M84): immediate pause, whatever the soft-state policy or
+    # hysteresis counters say. snapshot_state already reads unknown.
+    corrupt_pause = snap_problem is not None
     # Expired/unverifiable evidence fails closed: effective state is
     # stale and pauses immediately, whatever the soft-state policy
     # says. Hard states keep their own effective state.
@@ -288,13 +361,15 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
                 % (freshness,
                    "missing" if freshness == "missing" else "unparseable",
                    snap_state))
-    soft_bad = effective_state in pol["pause_states"] and not freshness_pause
-    good = fresh_enough and (
+    soft_bad = effective_state in pol["pause_states"] \
+        and not freshness_pause and not corrupt_pause
+    good = fresh_enough and not corrupt_pause and (
         snap_state == "ok" or (snap_state in SOFT_STATES and not soft_bad))
-    if fresh_enough and snap_state in SOFT_STATES and not soft_bad:
+    if fresh_enough and not corrupt_pause \
+            and snap_state in SOFT_STATES and not soft_bad:
         reasons.append("state %s allowed by policy (warning)" % snap_state)
 
-    if hard or soft_bad or freshness_pause:
+    if hard or soft_bad or freshness_pause or corrupt_pause:
         entry["consecutive_bad"] = int(entry.get("consecutive_bad") or 0) + 1
         entry["consecutive_good"] = 0
     elif good:
@@ -306,6 +381,10 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
     if hard:
         desired = "pause_new"
         reasons.append("state %s pauses new assignments immediately" % snap_state)
+    elif corrupt_pause:
+        desired = "pause_new"
+        reasons.append("corrupt snapshot evidence pauses new assignments "
+                       "immediately (fail-closed)")
     elif freshness_pause:
         desired = "pause_new"
         reasons.append("expired snapshot evidence pauses new assignments "
@@ -341,7 +420,8 @@ def decide(snapshot, subject, state=None, policy=None, now=None):
     if desired != current:
         over_budget = len(transitions) >= pol["budget_max_transitions"]
         if over_budget and not (desired == "pause_new"
-                                and (hard or freshness_pause)):
+                                and (hard or freshness_pause
+                                     or corrupt_pause)):
             reasons.append("action budget exhausted (%d transitions/%ds); "
                            "holding %s" % (len(transitions),
                                            pol["budget_window_seconds"],
