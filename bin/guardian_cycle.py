@@ -3548,6 +3548,10 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
                 policy = json.load(handle)
             if not isinstance(policy, dict):
                 raise ValueError("policy is not a JSON object")
+            # Semantic validation at startup (M85): a malformed
+            # policy is a config error (exit 2) before any cycle
+            # runs, never a silently widened admission gate.
+            admission_mod.merge_policy(policy)
         except (OSError, ValueError) as error:
             print("guardian_cycle: cannot load policy: %s" % error,
                   file=sys.stderr)

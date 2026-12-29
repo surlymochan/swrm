@@ -65,6 +65,20 @@ Safety semantics (parent #215, epic #321):
   hysteresis semantics above, and an absent ``drains`` field keeps
   the legacy no-drains reading.
 
+- Policy semantic integrity (M85, #532/#533): the policy tunes how
+  strict the gate is, so a malformed policy must never silently
+  widen it. ``merge_policy`` fails loud with
+  :class:`AdmissionPolicyError` on a non-object policy, unknown keys
+  (typos), a ``pause_states`` that is not a list of soft states
+  (capitalised/trailing-space/hard-state entries included), and
+  threshold/cooldown/budget/skew values of the wrong type or out of
+  bounds -- the same fail-loud rule the recovery planner policy
+  already follows. An explicit empty ``pause_states`` stays the
+  legitimate allow-with-warning opt-out, and the M52
+  ``max_snapshot_age_seconds`` illegal-keeps-default rule is
+  unchanged. The CLI exits 2 with the state file untouched;
+  ``guardian_cycle --policy`` is validated before any cycle runs.
+
 Stdlib only, opt-in, bounded input, no network, no LLM. No existing
 subcommand signature, CLI name, bin path, ``OPENSWARM_*`` variable or
 SKILL contract changes.
@@ -122,38 +136,92 @@ def _num(value):
     return None
 
 
+class AdmissionPolicyError(ValueError):
+    """Admission policy is present but semantically malformed (M85).
+
+    Raised instead of silently filtering/defaulting values in a way
+    that widens admission vs operator intent (a capitalised
+    ``pause_states`` entry dropped to an allow, a string
+    ``bad_threshold`` ignored back to the default, a typo'd key
+    skipped). No decision is held or persisted on a malformed
+    policy; the operator fixes the policy and retries.
+    """
+
+
 def merge_policy(policy=None):
-    """Return a validated policy dict (defaults + bounded overrides)."""
+    """Return a validated policy dict (defaults + bounded overrides).
+
+    ``None`` means defaults. Anything else must be a JSON object
+    whose keys are all known and whose values are well-formed
+    (M85); malformed input raises :class:`AdmissionPolicyError`
+    rather than silently widening the gate. The one retained
+    leniency is M52's: an illegal ``max_snapshot_age_seconds``
+    keeps the default, since that can only narrow the freshness
+    gate, never widen it.
+    """
     merged = dict(DEFAULT_POLICY)
     merged["pause_states"] = list(DEFAULT_POLICY["pause_states"])
-    if isinstance(policy, dict):
-        states = policy.get("pause_states")
-        if isinstance(states, list):
-            merged["pause_states"] = [s for s in states if s in SOFT_STATES]
-        for key in ("bad_threshold", "good_threshold",
-                    "budget_max_transitions"):
-            value = _num(policy.get(key))
-            if value is not None and 1 <= value <= 1000:
-                merged[key] = int(value)
-        for key in ("cooldown_seconds", "budget_window_seconds"):
-            value = _num(policy.get(key))
-            if value is not None and 0 <= value <= 86400 * 7:
-                merged[key] = value
-        if "max_snapshot_age_seconds" in policy:
-            raw = policy.get("max_snapshot_age_seconds")
-            value = _num(raw)
-            if raw is None or value == 0:
-                merged["max_snapshot_age_seconds"] = None  # disabled
-            elif value is not None and value > 0 and math.isfinite(value):
-                merged["max_snapshot_age_seconds"] = min(
-                    max(value, 1), MAX_SNAPSHOT_AGE_BOUND)
-            # Illegal (negative/non-numeric/bool/non-finite) keeps the
-            # default: a typo must never widen or disable the gate.
-        if "max_clock_skew_seconds" in policy:
-            value = _num(policy.get("max_clock_skew_seconds"))
-            if value is not None and math.isfinite(value):
-                merged["max_clock_skew_seconds"] = min(
-                    max(value, 0), MAX_CLOCK_SKEW_BOUND)
+    if policy is None:
+        return merged
+    if not isinstance(policy, dict):
+        raise AdmissionPolicyError(
+            "admission policy must be a JSON object, got %s; "
+            "refusing to fall back to defaults"
+            % type(policy).__name__)
+    unknown = sorted(set(policy) - set(DEFAULT_POLICY))
+    if unknown:
+        raise AdmissionPolicyError(
+            "admission policy has unknown key(s) %s (known: %s); "
+            "refusing to guess intent"
+            % (", ".join(unknown), ", ".join(sorted(DEFAULT_POLICY))))
+    if "pause_states" in policy:
+        states = policy["pause_states"]
+        if not isinstance(states, list) or any(
+                s not in SOFT_STATES for s in states):
+            raise AdmissionPolicyError(
+                "admission policy pause_states must be a list drawn "
+                "from %s (empty = explicit allow-with-warning), "
+                "got %r" % ("/".join(SOFT_STATES), states))
+        merged["pause_states"] = list(dict.fromkeys(states))
+    for key in ("bad_threshold", "good_threshold",
+                "budget_max_transitions"):
+        if key in policy:
+            value = policy[key]
+            if isinstance(value, bool) \
+                    or not isinstance(value, int) \
+                    or not 1 <= value <= 1000:
+                raise AdmissionPolicyError(
+                    "admission policy %s must be an int in 1..1000, "
+                    "got %r" % (key, value))
+            merged[key] = value
+    for key in ("cooldown_seconds", "budget_window_seconds"):
+        if key in policy:
+            value = _num(policy[key])
+            if value is None or not math.isfinite(value) \
+                    or not 0 <= value <= 86400 * 7:
+                raise AdmissionPolicyError(
+                    "admission policy %s must be a finite number in "
+                    "0..%d, got %r" % (key, 86400 * 7, policy[key]))
+            merged[key] = value
+    if "max_snapshot_age_seconds" in policy:
+        raw = policy.get("max_snapshot_age_seconds")
+        value = _num(raw)
+        if raw is None or value == 0:
+            merged["max_snapshot_age_seconds"] = None  # disabled
+        elif value is not None and value > 0 and math.isfinite(value):
+            merged["max_snapshot_age_seconds"] = min(
+                max(value, 1), MAX_SNAPSHOT_AGE_BOUND)
+        # Illegal (negative/non-numeric/bool/non-finite) keeps the
+        # default: a typo must never widen or disable the gate.
+    if "max_clock_skew_seconds" in policy:
+        value = _num(policy["max_clock_skew_seconds"])
+        if value is None or not math.isfinite(value):
+            raise AdmissionPolicyError(
+                "admission policy max_clock_skew_seconds must be a "
+                "finite number, got %r"
+                % (policy["max_clock_skew_seconds"],))
+        merged["max_clock_skew_seconds"] = min(
+            max(value, 0), MAX_CLOCK_SKEW_BOUND)
     return merged
 
 
@@ -591,7 +659,8 @@ def main(argv=None):
         decision = decide_and_persist(args.snapshot, args.subject,
                                       args.state, policy=policy,
                                       now=args.now)
-    except (AdmissionStateError, AdmissionInputError) as error:
+    except (AdmissionStateError, AdmissionInputError,
+            AdmissionPolicyError) as error:
         # Fail closed and loud: exit 2 (distinct from allow=0 and
         # pause_new=3); the corrupt state file is left untouched.
         print("guardian-admission: %s" % error, file=sys.stderr)
