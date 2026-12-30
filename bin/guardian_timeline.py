@@ -44,6 +44,20 @@ malformed lines are counted in the output rather than dropped or
 fatal, and an unreadable input file fails loud. Stdlib only, no
 network, no LLM. No existing subcommand signature, CLI name, bin path,
 ``OPENSWARM_*`` variable or SKILL contract changes.
+
+Semantic integrity (M90, #557): a ledger entry carrying a
+``guardian_gate`` record that is semantically corrupt (bad subject
+shape, decision/state/freshness outside their enums, non-finite or
+negative timestamps, partial freshness fields, non-bool flags) is
+counted malformed (``corrupt_guardian_events``) and never coerced or
+trusted -- previously such records were str()-coerced, truncated into
+other subjects, masked by timestamp fallback, or emitted with NaN
+timestamps as invalid JSON, and this timeline feeds the recovery
+planner. The persisted admission state, window bounds and subject
+filter fail loud instead of being silently ignored/trusted. Legacy
+shapes are preserved: pre-M52 records without freshness fields surface
+nulls, bypassed/error records without decided_at/snapshot_state still
+count, and an absent decided_at falls back to the entry timestamp.
 """
 
 import argparse
@@ -54,11 +68,23 @@ import os
 import sys
 
 SCHEMA = "guardian-timeline/1"
+STATE_SCHEMA = "guardian-admission-state/1"
 MAX_LINES = 200000
 MAX_SUBJECTS = 1000
 MAX_SUBJECT_LEN = 200
 DECISIONS = ("allow", "pause_new", "bypassed", "error")
 ENTRY_POINTS = ("run", "batch", "fleet", "intake")
+# Every snapshot_state guardian_admission can persist (M84 KNOWN_STATES).
+KNOWN_STATES = ("ok", "down", "drained", "degraded", "unknown", "stale")
+# Every snapshot_freshness guardian_admission can persist (M52).
+FRESHNESS = ("fresh", "stale", "missing", "invalid", "future", "disabled")
+# Admission clock-skew policy bound: a fresh age below -3600 cannot be
+# produced by the real gate.
+MAX_CLOCK_SKEW_BOUND = 3600
+
+
+class TimelineStateError(ValueError):
+    """Persisted admission state / window / filter is malformed (M90)."""
 
 
 def _num(value):
@@ -69,68 +95,144 @@ def _num(value):
     return None
 
 
-def _freshness_fields(record):
-    """(freshness, age, max_age) from a guardian record, null-safe.
+def _valid_subject(value):
+    """kind:id shape exactly as the gates persist it (M90)."""
+    if not isinstance(value, str) or not value \
+            or len(value) > MAX_SUBJECT_LEN or value != value.strip():
+        return False
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return False
+    kind, sep, subject_id = value.partition(":")
+    return bool(sep and kind and subject_id)
 
-    Records predating the M52 freshness gate carry none of the
-    fields; malformed values degrade to None rather than crashing
-    the read-only aggregation.
+
+def _timestamp(value):
+    """(ok, ts): a present timestamp must be finite and >= 0."""
+    ts = _num(value)
+    if ts is None or not math.isfinite(ts) or ts < 0:
+        return False, None
+    return True, ts
+
+
+def _freshness_fields(record):
+    """(freshness, age, max_age), or None if semantically corrupt.
+
+    Records predating the M52 freshness gate carry none of the fields
+    and surface nulls; partial or inconsistent fields are corruption
+    (M90), never silently nulled.
     """
     freshness = record.get("snapshot_freshness")
-    if not isinstance(freshness, str) or not freshness:
-        freshness = None
-    else:
-        freshness = freshness[:64]
-    age = _num(record.get("snapshot_age_seconds"))
-    if age is not None and not math.isfinite(age):
-        age = None
-    max_age = record.get("max_snapshot_age_seconds")
-    if isinstance(max_age, bool) or not isinstance(max_age, (int, float)) \
-            or not math.isfinite(max_age):
-        max_age = None
+    age_raw = record.get("snapshot_age_seconds")
+    max_raw = record.get("max_snapshot_age_seconds")
+    if freshness is None:
+        if age_raw is not None or max_raw is not None:
+            return None
+        return None, None, None
+    if freshness not in FRESHNESS:
+        return None
+    age = _num(age_raw) if age_raw is not None else None
+    if age_raw is not None and (age is None or not math.isfinite(age)):
+        return None
+    max_age = max_raw
+    if max_raw is not None and (
+            isinstance(max_raw, bool)
+            or not isinstance(max_raw, (int, float))
+            or not math.isfinite(max_raw) or max_raw <= 0):
+        return None
+    if freshness == "disabled":
+        if max_age is not None:
+            return None
+    elif max_age is None:
+        return None
+    if freshness in ("missing", "invalid"):
+        if age is not None:
+            return None
+    elif freshness == "fresh":
+        if age is None or age < -MAX_CLOCK_SKEW_BOUND or age > max_age:
+            return None
+    elif freshness == "stale":
+        if age is None or age <= max_age:
+            return None
+    elif freshness == "future":
+        if age is None or age >= 0:
+            return None
     return freshness, age, max_age
 
 
 def _entry_point(entry):
+    """Entry point, or None if attribution fields are corrupt."""
+    for flag in ("batch_guardian_gate", "fleet_guardian_gate"):
+        value = entry.get(flag)
+        if value is not None and not isinstance(value, bool):
+            return None
+    kind = entry.get("kind")
+    if kind is not None and not isinstance(kind, str):
+        return None
     if entry.get("batch_guardian_gate"):
         return "batch"
     if entry.get("fleet_guardian_gate"):
         return "fleet"
-    kind = str(entry.get("kind") or "")
-    if kind.startswith("intake_guardian_gate"):
+    if (kind or "").startswith("intake_guardian_gate"):
         return "intake"
     return "run"
 
 
 def _event(entry):
-    """Extract one guardian event from a ledger entry, or None."""
-    if not isinstance(entry, dict):
-        return None
+    """Extract one guardian event: (kind, event).
+
+    kind is "event", "non_guardian" (no guardian_gate record), or
+    "corrupt" (guardian_gate present but semantically malformed, M90).
+    """
+    if not isinstance(entry, dict) or "guardian_gate" not in entry:
+        return "non_guardian", None
     record = entry.get("guardian_gate")
     if not isinstance(record, dict):
-        return None
+        return "corrupt", None
     decision = record.get("decision")
     if decision not in DECISIONS:
-        return None
-    subject = str(record.get("subject") or "")[:MAX_SUBJECT_LEN]
-    if not subject:
-        return None
-    ts = _num(record.get("decided_at"))
-    if ts is None:
-        ts = _num(entry.get("ts"))
-    if ts is None:
-        ts = _num(entry.get("created_at"))
-    freshness, age, max_age = _freshness_fields(record)
-    return {
+        return "corrupt", None
+    subject = record.get("subject")
+    if not _valid_subject(subject):
+        return "corrupt", None
+    snapshot_state = record.get("snapshot_state")
+    if decision in ("allow", "pause_new"):
+        if snapshot_state not in KNOWN_STATES:
+            return "corrupt", None
+    elif snapshot_state is not None and snapshot_state not in KNOWN_STATES:
+        return "corrupt", None
+    dry_run = record.get("dry_run")
+    if dry_run is not None and not isinstance(dry_run, bool):
+        return "corrupt", None
+    # A present decided_at must be valid; only an absent one falls
+    # back to the entry timestamp (a corrupt stamp is never masked).
+    ts = None
+    for value in (record.get("decided_at"), entry.get("ts"),
+                  entry.get("created_at")):
+        if value is None:
+            continue
+        ok, ts = _timestamp(value)
+        if not ok:
+            return "corrupt", None
+        break
+    if decision in ("allow", "pause_new") and ts is None:
+        return "corrupt", None
+    fields = _freshness_fields(record)
+    if fields is None:
+        return "corrupt", None
+    freshness, age, max_age = fields
+    entry_point = _entry_point(entry)
+    if entry_point is None:
+        return "corrupt", None
+    return "event", {
         "subject": subject,
         "decision": decision,
-        "snapshot_state": record.get("snapshot_state"),
+        "snapshot_state": snapshot_state,
         "snapshot_freshness": freshness,
         "snapshot_age_seconds": age,
         "max_snapshot_age_seconds": max_age,
-        "entry_point": _entry_point(entry),
+        "entry_point": entry_point,
         "ts": ts,
-        "dry_run": bool(record.get("dry_run")),
+        "dry_run": bool(dry_run),
     }
 
 
@@ -142,6 +244,7 @@ def read_ledger(path):
     """
     events = []
     stats = {"path": path, "lines": 0, "malformed": 0,
+             "corrupt_guardian_events": 0,
              "non_guardian": 0, "guardian_events": 0, "truncated": False}
     with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -157,9 +260,13 @@ def read_ledger(path):
             except ValueError:
                 stats["malformed"] += 1
                 continue
-            event = _event(entry)
-            if event is None:
+            kind, event = _event(entry)
+            if kind == "non_guardian":
                 stats["non_guardian"] += 1
+                continue
+            if kind == "corrupt":
+                stats["malformed"] += 1
+                stats["corrupt_guardian_events"] += 1
                 continue
             stats["guardian_events"] += 1
             events.append(event)
@@ -304,13 +411,67 @@ def _subject_timeline(subject, events, state_entry):
     }
 
 
+def _validate_state(state):
+    """Persisted admission state subjects, fail-loud (M90).
+
+    The state wins over ledger events for current_decision, so a
+    corrupt decision must never be trusted verbatim and a malformed
+    state must never be silently ignored.
+    """
+    if state is None:
+        return {}
+    if not isinstance(state, dict):
+        raise TimelineStateError("admission state is not a JSON object")
+    schema = state.get("schema")
+    if schema is not None and schema != STATE_SCHEMA:
+        raise TimelineStateError(
+            "admission state schema %r is not %s" % (schema, STATE_SCHEMA))
+    subjects = state.get("subjects")
+    if not isinstance(subjects, dict):
+        raise TimelineStateError(
+            "admission state subjects is not a JSON object")
+    for name, entry in subjects.items():
+        if not _valid_subject(name):
+            raise TimelineStateError(
+                "admission state subject %r is malformed" % (name,))
+        if not isinstance(entry, dict):
+            raise TimelineStateError(
+                "admission state entry for %s is not a JSON object" % name)
+        decision = entry.get("decision")
+        if decision is not None and decision not in ("allow", "pause_new"):
+            raise TimelineStateError(
+                "admission state decision for %s is %r, expected "
+                "allow/pause_new" % (name, decision))
+    return subjects
+
+
+def _validate_window(subject, since, until):
+    if subject is not None and not _valid_subject(subject):
+        raise TimelineStateError("subject filter %r is malformed"
+                                 % (subject,))
+    for label, value in (("since", since), ("until", until)):
+        if value is None:
+            continue
+        ok, _ts = _timestamp(value)
+        if not ok:
+            raise TimelineStateError(
+                "%s bound %r is not a finite non-negative epoch second"
+                % (label, value))
+    if since is not None and until is not None and since > until:
+        raise TimelineStateError(
+            "since bound %r is after until bound %r" % (since, until))
+
+
 def build_timeline(ledger_paths, state=None, subject=None,
                    since=None, until=None):
     """Aggregate guardian records into a recovery timeline dict.
 
     Pure apart from reading ``ledger_paths``; raises OSError if a
-    ledger file is unreadable.
+    ledger file is unreadable, TimelineStateError if the persisted
+    state, window bounds or subject filter are malformed (M90).
     """
+    _validate_window(subject, since, until)
+    state_subjects = _validate_state(state)
     events = []
     inputs = []
     for path in ledger_paths:
@@ -338,10 +499,6 @@ def build_timeline(ledger_paths, state=None, subject=None,
         keep = sorted(by_subject)[:MAX_SUBJECTS]
         by_subject = {name: by_subject[name] for name in keep}
 
-    state_subjects = {}
-    if isinstance(state, dict) and isinstance(state.get("subjects"), dict):
-        state_subjects = state["subjects"]
-
     subjects = [
         _subject_timeline(name, by_subject[name], state_subjects.get(name))
         for name in sorted(by_subject)
@@ -354,6 +511,8 @@ def build_timeline(ledger_paths, state=None, subject=None,
             "guardian_events": sum(s["guardian_events"] for s in inputs),
             "events_in_window": len(filtered),
             "malformed_lines": sum(s["malformed"] for s in inputs),
+            "corrupt_guardian_events": sum(
+                s["corrupt_guardian_events"] for s in inputs),
             "subjects": len(subjects),
             "open_episodes": sum(
                 1 for item in subjects
@@ -393,12 +552,17 @@ def main(argv=None):
         timeline = build_timeline(args.ledger, state=state,
                                   subject=args.subject,
                                   since=args.since, until=args.until)
+    except TimelineStateError as error:
+        print(json.dumps({"schema": SCHEMA,
+                          "error": "state/window malformed: %s" % error},
+                         sort_keys=True))
+        return 2
     except OSError as error:
         print(json.dumps({"schema": SCHEMA,
                           "error": "ledger unreadable: %s" % error},
                          sort_keys=True))
         return 2
-    print(json.dumps(timeline, indent=2, sort_keys=True))
+    print(json.dumps(timeline, indent=2, sort_keys=True, allow_nan=False))
     return 0
 
 

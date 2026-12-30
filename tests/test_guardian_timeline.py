@@ -147,9 +147,12 @@ class TestAttribution(TimelineCase):
         rows = [entry(ts=1000.0), "{not json", {"id": "plain", "ts": 1},
                 {"guardian_gate": {"decision": "bogus"}}, ""]
         timeline = gt.build_timeline([self.ledger(rows)])
-        self.assertEqual(timeline["totals"]["malformed_lines"], 1)
+        # M90: a guardian_gate record with a bogus decision is corrupt,
+        # counted malformed -- no longer hidden as non_guardian.
+        self.assertEqual(timeline["totals"]["malformed_lines"], 2)
+        self.assertEqual(timeline["totals"]["corrupt_guardian_events"], 1)
         self.assertEqual(timeline["totals"]["guardian_events"], 1)
-        self.assertEqual(timeline["inputs"][0]["non_guardian"], 2)
+        self.assertEqual(timeline["inputs"][0]["non_guardian"], 1)
 
     def test_subject_filter_and_window(self):
         rows = [entry(ts=1000.0),
@@ -260,13 +263,15 @@ class TestFreshnessVisibility(TimelineCase):
         self.assertIsNone(subject["latest_snapshot_age_seconds"])
         self.assertIsNone(subject["latest_max_snapshot_age_seconds"])
 
-    def test_malformed_freshness_values_are_null_not_fatal(self):
+    def test_malformed_freshness_values_are_counted_corrupt(self):
+        # M90 contract narrowing: malformed freshness used to degrade
+        # to nulls; a semantically corrupt guardian record is now
+        # counted malformed and never trusted (see #557).
         row = entry(ts=1000.0, freshness=42, age="old", max_age=True)
-        subject = self.subject(gt.build_timeline([self.ledger([row])]))
-        note = subject["notifications"][0]
-        self.assertIsNone(note["snapshot_freshness"])
-        self.assertIsNone(note["snapshot_age_seconds"])
-        self.assertIsNone(note["max_snapshot_age_seconds"])
+        timeline = gt.build_timeline([self.ledger([row])])
+        self.assertEqual(timeline["totals"]["guardian_events"], 0)
+        self.assertEqual(timeline["totals"]["corrupt_guardian_events"], 1)
+        self.assertEqual(timeline["subjects"], [])
 
 
 class TestCli(TimelineCase):
