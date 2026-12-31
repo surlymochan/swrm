@@ -33,6 +33,31 @@ class FleetAutoTests(unittest.TestCase):
         for kind, difficulty, lane in expected:
             self.assertEqual(preference(kind, difficulty)[0], lane)
 
+    def test_preference_returns_the_full_lane_ordering_for_every_branch(self):
+        expected = [
+            (('migration', 4), ['A1', 'C1', 'GH2', 'K1', 'M1']),
+            (('migration', 5), ['A1', 'C1', 'GH2', 'K1', 'M1']),
+            (('migration', 3), ['A1', 'C1', 'GH1', 'M1', 'K1']),
+            (('migration', 1), ['A1', 'C1', 'GH1', 'M1', 'K1']),
+            (('impl', 5), ['C1', 'GH2', 'A1', 'K1', 'M1']),
+            (('test', 5), ['C1', 'GH2', 'A1', 'K1', 'M1']),
+            (('docs', 5), ['C1', 'GH2', 'A1', 'K1', 'M1']),
+            (('impl', 4), ['GH2', 'C1', 'A1', 'K1', 'M1']),
+            (('test', 3), ['K1', 'C1', 'GH1', 'M1', 'A1']),
+            (('refactor', 2), ['K1', 'C1', 'GH1', 'M1', 'A1']),
+            (('debug', 1), ['K1', 'C1', 'GH1', 'M1', 'A1']),
+            (('mechanical', 1), ['M1', 'GH1', 'K1', 'C1', 'A1']),
+            (('format', 2), ['M1', 'GH1', 'K1', 'C1', 'A1']),
+            (('docs', 2), ['M1', 'GH1', 'K1', 'C1', 'A1']),
+            (('impl', 2), ['GH1', 'M1', 'K1', 'C1', 'A1']),
+            (('impl', 1), ['GH1', 'M1', 'K1', 'C1', 'A1']),
+            (('impl', 3), ['C1', 'K1', 'GH1', 'M1', 'A1']),
+            (('review', 3), ['C1', 'K1', 'GH1', 'M1', 'A1']),
+        ]
+        for (kind, difficulty), lanes in expected:
+            with self.subTest(kind=kind, difficulty=difficulty):
+                self.assertEqual(preference(kind, difficulty), lanes)
+
     def test_complex_copilot_never_falls_back_to_haiku(self):
         for kind in ('impl', 'test', 'migration'):
             for difficulty in (4, 5):
