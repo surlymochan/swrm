@@ -1115,17 +1115,282 @@ def _history_tail(fd, size):
 
 
 def _parse_history_line(raw, number):
-    """One terminated ledger line -> entry dict, or raise."""
+    """One terminated ledger line -> validated entry, or raise.
+
+    Strict JSON (M94): duplicate keys and NaN/Infinity tokens are
+    corruption, never a silently dropped first value or a NaN
+    re-emitted into the summary. Semantic validation
+    (_validate_history_entry) runs here so every file-boundary
+    reader -- summary, compaction, supervised retention -- refuses
+    the same corrupt ledger before anything is rewritten.
+    """
+    def _object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key %r" % key)
+            obj[key] = value
+        return obj
+
+    def _constant(token):
+        raise ValueError("non-finite number %s" % token)
+
     try:
-        entry = json.loads(raw.decode("utf-8"))
+        entry = json.loads(raw.decode("utf-8"),
+                           object_pairs_hook=_object,
+                           parse_constant=_constant)
     except ValueError as error:
         raise ValueError(
-            "history ledger line %d is not JSON: %s"
+            "history ledger line %d is not strict JSON: %s"
             % (number, error))
     if not isinstance(entry, dict):
         raise ValueError(
             "history ledger line %d is not a JSON object" % number)
+    _validate_history_entry(entry, number)
     return entry
+
+
+# --- History entry semantic validation (M94) -----------------------
+# The summarizer/compactor consume these fields; before M94 a
+# semantically corrupt line was silently ignored per-field,
+# fabricated into checkpoint totals, crashed the summary with a
+# traceback, or was destroyed by the compaction rewrite. Unknown
+# extra entry fields stay allowed (forward compatibility); known
+# fields, count families and checkpoint summaries -- whose unknown
+# keys compaction would silently drop -- are validated exactly.
+# Count-key constants are defined below; resolved at call time.
+
+def _hist_bad(number, what):
+    raise ValueError(
+        "history ledger line %d is corrupt: %s" % (number, what))
+
+
+def _hist_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0
+
+
+def _hist_time(value):
+    return _finite(value) and value >= 0
+
+
+def _validate_counts(number, entry, field, allowed, binary=()):
+    counts = entry.get(field)
+    if counts is None and field not in entry:
+        return
+    if not isinstance(counts, dict) or not counts:
+        _hist_bad(number, "%s is not a non-empty object" % field)
+    for key, value in counts.items():
+        if key not in allowed:
+            _hist_bad(number, "%s has unknown key %r" % (field, key))
+        if not _hist_count(value):
+            _hist_bad(number, "%s.%s is not a count" % (field, key))
+        if key in binary and value not in (0, 1):
+            _hist_bad(number, "%s.%s is not 0/1" % (field, key))
+
+
+def _validate_summary(number, summary):
+    """A checkpoint's embedded aggregate, exactly as generated."""
+    if not isinstance(summary, dict):
+        _hist_bad(number, "checkpoint summary is not an object")
+    plain = {"schema", "entries", "cycles", "cycles_ok",
+             "cycles_failed", "failures_by_stage",
+             "max_consecutive_failures", "total_duration_s",
+             "first_started_at", "last_started_at", "last_status",
+             "last_stop_reason", "supervisor_stops"}
+    families = {"fingerprint", "recovery", "recovery_audit"}
+    if set(summary) - plain - families:
+        _hist_bad(number, "checkpoint summary has unknown keys %r"
+                  % sorted(set(summary) - plain - families))
+    if summary.get("schema") != SCHEMA_HISTORY_SUMMARY:
+        _hist_bad(number, "checkpoint summary schema mismatch")
+    for key in ("entries", "cycles", "cycles_ok", "cycles_failed",
+                "max_consecutive_failures", "supervisor_stops"):
+        if not _hist_count(summary.get(key)):
+            _hist_bad(number, "checkpoint summary %s malformed" % key)
+    if summary["cycles_ok"] + summary["cycles_failed"] \
+            != summary["cycles"]:
+        _hist_bad(number, "checkpoint summary cycle totals inconsistent")
+    if summary["entries"] != summary["cycles"] \
+            + summary["supervisor_stops"]:
+        _hist_bad(number, "checkpoint summary entries inconsistent")
+    stages = summary.get("failures_by_stage")
+    if not isinstance(stages, dict) or any(
+            not isinstance(k, str) or not k or not _hist_count(v)
+            for k, v in stages.items()):
+        _hist_bad(number, "checkpoint summary failures_by_stage malformed")
+    if sum(stages.values()) != summary["cycles_failed"]:
+        _hist_bad(number, "checkpoint summary failures inconsistent")
+    if not _hist_time(summary.get("total_duration_s")):
+        _hist_bad(number, "checkpoint summary total_duration_s malformed")
+    for key in ("first_started_at", "last_started_at"):
+        value = summary.get(key)
+        if (value is None) != (summary["cycles"] == 0) \
+                or (value is not None and not _hist_time(value)):
+            _hist_bad(number, "checkpoint summary %s malformed" % key)
+    status = summary.get("last_status")
+    if (status is None) != (summary["cycles"] == 0) \
+            or status not in (None, "ok", "failed"):
+        _hist_bad(number, "checkpoint summary last_status malformed")
+    reason = summary.get("last_stop_reason")
+    if (reason is None) != (summary["supervisor_stops"] == 0) \
+            or reason not in (None, "completed", "stop_requested",
+                              "max_consecutive_failures", "interrupted"):
+        _hist_bad(number, "checkpoint summary last_stop_reason malformed")
+    fp = summary.get("fingerprint")
+    if fp is not None:
+        if not isinstance(fp, dict) or set(fp) != {
+                "cycles", "totals", "last_unresolved_total",
+                "max_unresolved_total"} \
+                or not _hist_count(fp.get("cycles")) \
+                or fp["cycles"] > summary["cycles"]:
+            _hist_bad(number, "checkpoint fingerprint summary malformed")
+        totals = fp.get("totals")
+        if not isinstance(totals, dict) \
+                or not set(FINGERPRINT_TOTAL_KEYS) <= set(totals) \
+                or set(totals) - set(FINGERPRINT_TOTAL_KEYS
+                                      + FINGERPRINT_OPTIONAL_TOTAL_KEYS) \
+                or any(not _hist_count(v) for v in totals.values()):
+            _hist_bad(number, "checkpoint fingerprint totals malformed")
+        for key in ("last_unresolved_total", "max_unresolved_total"):
+            if fp.get(key) is not None and not _hist_count(fp[key]):
+                _hist_bad(number, "checkpoint fingerprint %s malformed" % key)
+    rec = summary.get("recovery")
+    if rec is not None:
+        totals = rec.get("totals") if isinstance(rec, dict) else None
+        if not isinstance(rec, dict) or set(rec) != {"cycles", "totals"} \
+                or not _hist_count(rec.get("cycles")) \
+                or rec["cycles"] > summary["cycles"] \
+                or not isinstance(totals, dict) \
+                or set(totals) != set(RECOVERY_COUNT_KEYS) \
+                or any(not _hist_count(v) for v in totals.values()):
+            _hist_bad(number, "checkpoint recovery summary malformed")
+    audit = summary.get("recovery_audit")
+    if audit is not None:
+        _validate_audit_summary(number, summary, audit)
+
+
+def _validate_audit_summary(number, summary, audit):
+    allowed = {"cycles", "cycles_with_findings", "last", "max",
+               "findings_streak_current", "findings_streak_max",
+               "findings_unchanged_streak_max", "cycles_escalated",
+               "escalation_hook_fired_total",
+               "escalation_hook_failed_total",
+               "escalation_hook_attempts_max",
+               "distinct_findings_fingerprints",
+               "last_findings_fingerprint"}
+    if not isinstance(audit, dict) or set(audit) - allowed \
+            or not _hist_count(audit.get("cycles")) \
+            or audit["cycles"] > summary["cycles"] \
+            or not _hist_count(audit.get("cycles_with_findings")) \
+            or audit["cycles_with_findings"] > audit["cycles"]:
+        _hist_bad(number, "checkpoint recovery-audit summary malformed")
+    for key in ("last", "max"):
+        gauges = audit.get(key)
+        if not isinstance(gauges, dict) \
+                or set(gauges) - set(RECOVERY_AUDIT_GAUGE_KEYS) \
+                or any(not _hist_count(v) for v in gauges.values()):
+            _hist_bad(number,
+                      "checkpoint recovery-audit %s malformed" % key)
+    for key in allowed - {"cycles", "cycles_with_findings", "last",
+                          "max", "last_findings_fingerprint"}:
+        if key in audit and not _hist_count(audit[key]):
+            _hist_bad(number,
+                      "checkpoint recovery-audit %s malformed" % key)
+    if audit.get("distinct_findings_fingerprints", 0) \
+            > audit["cycles_with_findings"]:
+        _hist_bad(number, "checkpoint distinct fingerprints inconsistent")
+    last_fp = audit.get("last_findings_fingerprint")
+    if last_fp is not None and not (isinstance(last_fp, str) and last_fp):
+        _hist_bad(number, "checkpoint last fingerprint malformed")
+
+
+def _validate_history_entry(entry, number):
+    if entry.get("schema") != SCHEMA_HISTORY:
+        _hist_bad(number, "schema is not %s" % SCHEMA_HISTORY)
+    kind = entry.get("kind")
+    if kind == "cycle":
+        if not _hist_count(entry.get("cycle_index")) \
+                or not _hist_time(entry.get("started_at")) \
+                or not _hist_count(entry.get("consecutive_failures")):
+            _hist_bad(number, "cycle index/start/failures malformed")
+        for key in ("finished_at", "duration_s", "next_wait_s"):
+            if entry.get(key) is not None and not _hist_time(entry[key]):
+                _hist_bad(number, "cycle %s malformed" % key)
+        status = entry.get("status")
+        if status not in ("ok", "failed"):
+            _hist_bad(number, "cycle status malformed")
+        stage, error = entry.get("failed_stage"), entry.get("error")
+        if status == "ok":
+            if stage is not None or error is not None \
+                    or entry["consecutive_failures"] != 0:
+                _hist_bad(number, "ok cycle carries failure fields")
+        elif not (isinstance(stage, str) and stage) \
+                or not (error is None or isinstance(error, str)) \
+                or entry["consecutive_failures"] < 1:
+            _hist_bad(number, "failed cycle fields malformed")
+        decisions = entry.get("decision_counts")
+        if decisions is not None:
+            if not isinstance(decisions, dict) or not decisions \
+                    or set(decisions) - {"allow", "pause_new"} \
+                    or any(not _hist_count(v)
+                           for v in decisions.values()):
+                _hist_bad(number, "cycle decision_counts malformed")
+        _validate_counts(
+            number, entry, "fingerprint_counts",
+            FINGERPRINT_TOTAL_KEYS + FINGERPRINT_OPTIONAL_TOTAL_KEYS
+            + ("unresolved_total",))
+        _validate_counts(number, entry, "recovery_counts",
+                         RECOVERY_COUNT_KEYS)
+        _validate_counts(
+            number, entry, "recovery_audit_counts",
+            RECOVERY_AUDIT_COUNT_KEYS + RECOVERY_AUDIT_STREAK_KEYS
+            + RECOVERY_AUDIT_HOOK_KEYS,
+            binary=("findings", "findings_escalated",
+                    "escalation_hook_fired", "escalation_hook_failed"))
+        has_audit = "recovery_audit_counts" in entry
+        if ("recovery_audit_findings_fingerprint" in entry) != has_audit:
+            _hist_bad(number, "audit counts/fingerprint unpaired")
+        fp = entry.get("recovery_audit_findings_fingerprint")
+        if fp is not None and not (isinstance(fp, str) and fp):
+            _hist_bad(number, "audit fingerprint malformed")
+    elif kind == "supervisor_stop":
+        if entry.get("reason") not in (
+                "completed", "stop_requested",
+                "max_consecutive_failures", "interrupted") \
+                or not _hist_count(entry.get("cycles_run")) \
+                or (entry.get("at") is not None
+                    and not _hist_time(entry["at"])):
+            _hist_bad(number, "supervisor_stop fields malformed")
+        for key in ("cycles_ok", "cycles_failed",
+                    "consecutive_failures", "max_consecutive_failures"):
+            if key in entry and not _hist_count(entry[key]):
+                _hist_bad(number, "supervisor_stop %s malformed" % key)
+        if "cycles_ok" in entry and "cycles_failed" in entry and \
+                entry["cycles_ok"] + entry["cycles_failed"] \
+                != entry["cycles_run"]:
+            _hist_bad(number, "supervisor_stop totals inconsistent")
+    elif kind == HISTORY_CHECKPOINT_KIND:
+        if not _hist_count(entry.get("pruned_entries")) \
+                or entry["pruned_entries"] < 1 \
+                or (entry.get("compacted_at") is not None
+                    and not _hist_time(entry["compacted_at"])) \
+                or ("torn_tail_dropped" in entry
+                    and not _hist_count(entry["torn_tail_dropped"])):
+            _hist_bad(number, "checkpoint fields malformed")
+        _validate_summary(number, entry.get("summary"))
+        if entry["pruned_entries"] != entry["summary"]["entries"]:
+            _hist_bad(number, "checkpoint pruned_entries inconsistent")
+        distinct = entry.get("distinct_findings_fingerprints")
+        if not isinstance(distinct, list) or any(
+                not (isinstance(v, str) and v) for v in distinct) \
+                or len(set(distinct)) != len(distinct):
+            _hist_bad(number, "checkpoint distinct fingerprints malformed")
+        audit = entry["summary"].get("recovery_audit") or {}
+        if len(distinct) != audit.get("distinct_findings_fingerprints", 0):
+            _hist_bad(number, "checkpoint distinct count inconsistent")
+    else:
+        _hist_bad(number, "unknown kind %r" % (kind,))
 
 
 def append_history(path, entry):
@@ -1147,7 +1412,8 @@ def append_history(path, entry):
     """
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    line = (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8")
+    line = (json.dumps(entry, sort_keys=True, allow_nan=False)
+            + "\n").encode("utf-8")
     # O_BINARY: tail repair does byte-exact lseek/read/truncate;
     # Windows text mode would translate \n and shift offsets.
     fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_RDWR
@@ -1877,8 +2143,8 @@ def compact_history(path, max_entries, now=None):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             for entry in [checkpoint] + tail:
-                handle.write(json.dumps(entry, sort_keys=True)
-                             + "\n")
+                handle.write(json.dumps(entry, sort_keys=True,
+                                            allow_nan=False) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
@@ -3471,7 +3737,7 @@ def main(argv=None, sample_fn=None, sleep_fn=None, now_fn=None,
         except (OSError, ValueError) as error:
             print("guardian_cycle: %s" % error, file=sys.stderr)
             return 2
-        print(json.dumps(summary, sort_keys=True))
+        print(json.dumps(summary, sort_keys=True, allow_nan=False))
         return 0
 
     try:
