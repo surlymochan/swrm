@@ -105,13 +105,27 @@ class FreshnessTests(HeartbeatBase):
         token = gc.acquire_lock(self.lock, now=NOW)
         gc.release_lock(self.lock, token)
 
-    def test_malformed_heartbeat_ignored(self):
+    def test_malformed_heartbeat_is_corrupt_not_ignored(self):
+        # M95 (#584) supersedes the old ignore-and-reclaim rule: a
+        # malformed heartbeat is semantic corruption, so a fresh
+        # file is refused untouched (a renewing holder writing a
+        # garbage heartbeat keeps its lock while its mtime stays
+        # fresh) and only an mtime aged past the corrupt grace
+        # reclaims. NaN serialises as the bare NaN token, which
+        # the strict parser also rejects.
         for bad in ("soon", None, True, float("nan")):
             self.write_lock({
                 "pid": os.getpid(),
                 "started_at": NOW - gc.LOCK_STALE_AFTER_S - 1,
                 "heartbeat_at": bad,
                 "token": "holder"})
+            os.utime(self.lock, (NOW, NOW))
+            before = Path(self.lock).read_bytes()
+            with self.assertRaises(gc.LockHeldError):
+                gc.acquire_lock(self.lock, now=NOW + 1)
+            self.assertEqual(Path(self.lock).read_bytes(), before)
+            aged = NOW - gc.LOCK_CORRUPT_GRACE_S - 1
+            os.utime(self.lock, (aged, aged))
             token = gc.acquire_lock(self.lock, now=NOW)
             gc.release_lock(self.lock, token)
 

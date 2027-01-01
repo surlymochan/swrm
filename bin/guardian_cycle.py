@@ -2198,9 +2198,87 @@ def atomic_write_json(path, payload):
         pass
 
 
+# M95 (#584): a parseable dict lock is not automatically a holder.
+# Holder identity and stamps are validated semantically before any
+# reclaim/renew/release decision; a corrupt dict follows the M79
+# corrupt path (fresh refused untouched, aged past the grace
+# reclaimable) instead of being stolen while fresh (invalid pid
+# read as a dead holder), blocking for the 25h stale bound
+# (token-less lock nobody can release), or crashing the contender
+# (huge pid/stamp OverflowError). Bounds are generous: real pids
+# fit in a signed 32-bit int on every supported platform, tokens
+# are uuid hex, and stamps are epoch seconds (9999-12-31 cap).
+LOCK_PID_MAX = 2 ** 31 - 1
+LOCK_TOKEN_MAX_LEN = 1024
+LOCK_STAMP_MAX = 253402300799.0  # 9999-12-31T23:59:59Z
+
+
+def _read_lock_file(lock_path):
+    """Strict-JSON lock payload, or raise OSError/ValueError.
+
+    Duplicate keys and NaN/Infinity tokens are corruption, never
+    last-wins: a duplicated ``pid``/``token`` must not let the
+    second value silently replace the holder identity.
+    """
+    def _object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key %r" % key)
+            obj[key] = value
+        return obj
+
+    def _constant(token):
+        raise ValueError("non-finite number %s" % token)
+
+    with open(lock_path, encoding="utf-8") as handle:
+        return json.load(handle, object_pairs_hook=_object,
+                         parse_constant=_constant)
+
+
+def _valid_lock_stamp(value):
+    """Epoch-seconds stamp in range, overflow-safe for huge ints."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return 0 <= value <= LOCK_STAMP_MAX
+    return math.isfinite(value) and 0.0 <= value <= LOCK_STAMP_MAX
+
+
+def _lock_corruption(data):
+    """Corruption reason for a parsed lock payload, or None.
+
+    Legal shapes: current ``{pid, started_at, heartbeat_at,
+    token}`` and pre-M78 without ``heartbeat_at``; extra keys are
+    forward compatibility and stay allowed. ``heartbeat_at`` must
+    not precede ``started_at`` (acquire stamps both equal, renew
+    only moves the heartbeat forward), so freshness can never be
+    taken from an inconsistent future start stamp.
+    """
+    if not isinstance(data, dict):
+        return "lock is not a JSON object"
+    pid = data.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) \
+            or not 1 <= pid <= LOCK_PID_MAX:
+        return "lock pid is not a valid process id"
+    token = data.get("token")
+    if not isinstance(token, str) or not token \
+            or len(token) > LOCK_TOKEN_MAX_LEN:
+        return "lock token is not a non-empty string"
+    if not _valid_lock_stamp(data.get("started_at")):
+        return "lock started_at is not a valid stamp"
+    if "heartbeat_at" in data:
+        if not _valid_lock_stamp(data["heartbeat_at"]):
+            return "lock heartbeat_at is not a valid stamp"
+        if float(data["heartbeat_at"]) < float(data["started_at"]):
+            return "lock heartbeat_at precedes started_at"
+    return None
+
+
 def _pid_alive(pid):
     """True if ``pid`` is a live process (never signals it)."""
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 \
+            or pid > LOCK_PID_MAX:
         return False
     if pid == os.getpid():
         return True
@@ -2229,7 +2307,7 @@ def _pid_alive(pid):
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
     return True
 
@@ -2412,38 +2490,38 @@ def acquire_lock(lock_path, now=None, pid_alive=None,
 def _lock_holder(lock_path, now, pid_alive, stale_after):
     """(holder_pid, is_stale) for an existing lock file."""
     try:
-        with open(lock_path, encoding="utf-8") as handle:
-            data = json.load(handle)
+        data = _read_lock_file(lock_path)
     except (OSError, ValueError):
         data = None
-    if not isinstance(data, dict):
-        # Half-written or corrupt: reclaim once past the corrupt
-        # grace by mtime (M79). Fresh corrupt is refused untouched
-        # so a live holder mid-write is never stolen from; aged
-        # corrupt has no live writer (atomic publish + mutex) and
-        # must not block restarts for the 25h stale bound.
+    if _lock_corruption(data) is not None:
+        # Half-written or corrupt (M79), including a parseable dict
+        # whose pid/token/stamps are semantically invalid (M95):
+        # reclaim once past the corrupt grace by mtime. Fresh
+        # corrupt is refused untouched so a live holder is never
+        # stolen from on the strength of a garbage pid read as
+        # dead; aged corrupt has no live writer (atomic publish +
+        # mutex, and a live holder renews the mtime) and must not
+        # block restarts for the 25h stale bound.
+        holder = data.get("pid") if isinstance(data, dict) else None
+        if isinstance(holder, bool) or not isinstance(holder, int) \
+                or not 1 <= holder <= LOCK_PID_MAX:
+            holder = None
         try:
             age = now - os.path.getmtime(lock_path)
         except OSError:
-            return None, True
-        return None, age > LOCK_CORRUPT_GRACE_S
-    pid = data.get("pid")
-    # Freshness is the newest finite stamp: a renewing holder (M78)
-    # stays fresh however old started_at is; a pre-M78 lock file
-    # without heartbeat_at keeps exact started_at semantics.
-    stamps = [float(data[key]) for key in ("started_at", "heartbeat_at")
-              if _finite(data.get(key))]
-    if stamps and now - max(stamps) > stale_after:
+            return holder, True
+        return holder, age > LOCK_CORRUPT_GRACE_S
+    pid = data["pid"]
+    # Freshness is the newest stamp: a renewing holder (M78) stays
+    # fresh however old started_at is; a pre-M78 lock file without
+    # heartbeat_at keeps exact started_at semantics. Both stamps
+    # are validated finite/in-range above, so float() cannot
+    # overflow here.
+    stamps = [float(data["started_at"])]
+    if "heartbeat_at" in data:
+        stamps.append(float(data["heartbeat_at"]))
+    if now - max(stamps) > stale_after:
         return pid, True
-    if not stamps:
-        # No finite stamp: freshness can never expire by stamp, so
-        # bound it by mtime instead of holding forever (M79).
-        try:
-            age = now - os.path.getmtime(lock_path)
-        except OSError:
-            return pid, True
-        if age > stale_after:
-            return pid, True
     if not pid_alive(pid):
         return pid, True
     return pid, False
@@ -2459,11 +2537,17 @@ def release_lock(lock_path, token):
     try:
         with _lock_mutex(lock_path):
             try:
-                with open(lock_path, encoding="utf-8") as handle:
-                    data = json.load(handle)
+                data = _read_lock_file(lock_path)
             except (OSError, ValueError):
                 return
-            if isinstance(data, dict) and data.get("token") == token:
+            # Exact unique token match only (M95): a duplicate-key
+            # file never reaches here (strict parse), and an empty
+            # or non-string token deletes nothing. Other fields
+            # may be corrupt -- releasing our own lock is cleanup,
+            # not a freshness decision.
+            if isinstance(data, dict) \
+                    and isinstance(token, str) and token \
+                    and data.get("token") == token:
                 try:
                     os.unlink(lock_path)
                 except OSError:
@@ -2488,24 +2572,38 @@ def renew_lock(lock_path, token, now=None):
     directory = os.path.dirname(os.path.abspath(lock_path))
     with _lock_mutex(lock_path):
         try:
-            with open(lock_path, encoding="utf-8") as handle:
-                data = json.load(handle)
+            data = _read_lock_file(lock_path)
         except (OSError, ValueError) as error:
             raise LockHeldError(
                 "guardian cycle lock %s lost (unreadable: %s); "
                 "refusing to continue unguarded"
                 % (lock_path, error))
-        if not isinstance(data, dict) or data.get("token") != token:
+        corruption = _lock_corruption(data)
+        if corruption is not None:
+            # M95: never rewrite (and thereby launder) a corrupt
+            # lock, and never preserve a corrupted dead pid that
+            # would let the next contender reclaim us. Fail
+            # closed, file byte-identical.
+            raise LockHeldError(
+                "guardian cycle lock %s lost (corrupt: %s); "
+                "refusing to continue as a second writer"
+                % (lock_path, corruption))
+        if data["token"] != token:
             raise LockHeldError(
                 "guardian cycle lock %s lost (token mismatch); "
+                "refusing to continue as a second writer" % lock_path)
+        if data["pid"] != os.getpid():
+            raise LockHeldError(
+                "guardian cycle lock %s lost (pid mismatch); "
                 "refusing to continue as a second writer" % lock_path)
         # Monotonic (M79): a wall-clock step backwards must not
         # move the heartbeat backwards -- past the stale bound the
         # heartbeat is the sole freshness evidence, and a stepped
         # renew would let a contender steal a live holder's lock.
-        existing = data.get("heartbeat_at")
-        data["heartbeat_at"] = (max(now, float(existing))
-                                if _finite(existing) else now)
+        # The floor is started_at for a pre-M78 lock, so the
+        # renewed heartbeat never precedes the start (M95).
+        existing = data.get("heartbeat_at", data["started_at"])
+        data["heartbeat_at"] = max(now, float(existing))
         payload = json.dumps(data, sort_keys=True) + "\n"
         fd, tmp = tempfile.mkstemp(dir=directory,
                                    prefix=".guardian-lock-",
