@@ -30,6 +30,7 @@ Honesty rules (UNKNOWN is a first-class state):
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -424,11 +425,161 @@ def _observation_key(obs):
 
 
 def _observation_ts(obs):
-    ts = obs.get("ts", obs.get("observed_at")) if isinstance(obs, dict) \
-        else None
-    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-        return float(ts)
-    return None
+    return _parse_ts(obs) if isinstance(obs, dict) else None
+
+
+class ObservationsError(ValueError):
+    """Observations file/entry is semantically corrupt (M93).
+
+    Raised instead of silently dropping, coercing, or rewriting the
+    malformed record: merging rewrites the whole observations file,
+    so a corrupt entry accepted here is persisted back to disk (and
+    a duplicate-key or NaN file came back as invalid JSON) while the
+    merge reported success. The target file is left byte-identical.
+    """
+
+
+def _bad(field, value, why):
+    raise ObservationsError(
+        "guardian observations field %r is malformed (%s): %r; "
+        "refusing to silently drop or coerce it" % (field, why, value))
+
+
+def _finite_num(field, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _bad(field, value, "not a number")
+    try:
+        number = float(value)
+    except OverflowError:
+        _bad(field, value, "not finite")
+    if not math.isfinite(number):
+        _bad(field, value, "not finite")
+    return number
+
+
+def _parse_ts(obs):
+    """Parsed ts/observed_at, None only when genuinely absent.
+
+    Mirrors guardian_observe (M86): numeric, numeric-string, and ISO
+    timestamps parse; a present-but-unparsable/bool/non-finite value
+    raises instead of comparing as 0, which let a stale incoming
+    observation displace a fresh stored one (M93).
+    """
+    if "ts" in obs:
+        value = obs["ts"]
+    elif "observed_at" in obs:
+        value = obs["observed_at"]
+    else:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _finite_num("ts", value)
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            return _finite_num("ts", float(text))
+        except ValueError:
+            pass
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return _finite_num("ts", parsed.timestamp())
+        except (ValueError, OverflowError, OSError):
+            _bad("ts", value, "unparsable timestamp")
+    _bad("ts", value, "not a timestamp")
+
+
+_RESOURCE_METRICS = ("cpu_pct", "mem_pct", "swap_pct", "disk_pct",
+                     "load_pct")
+
+
+def _validate_entry(obs):
+    """Validate one observation entry; return it unchanged.
+
+    Keyless dict entries (no kind, no id) and unknown kinds are
+    preserved verbatim -- merging must not destroy records it does
+    not understand. But a present kind/id must be a clean string
+    (a list kind / dict id merged under a garbage key nobody can
+    address), a present ts must parse, and state-deciding fields
+    for known kinds mirror guardian_observe's M86 rules.
+    """
+    if not isinstance(obs, dict):
+        _bad("observations[]", obs, "not an object")
+    kind = obs.get("kind")
+    if "kind" in obs:
+        if not isinstance(kind, str) or not kind \
+                or kind != kind.strip() or len(kind) > MAX_ID_LEN \
+                or any(c == ":" or c.isspace() or ord(c) < 0x20
+                       or ord(c) == 0x7F for c in kind):
+            _bad("kind", kind, "not a clean kind string")
+    if "id" in obs:
+        value = obs["id"]
+        if not isinstance(value, str) or not value \
+                or value != value.strip() or len(value) > MAX_ID_LEN \
+                or any(c == ":" or c.isspace() or ord(c) < 0x20
+                       or ord(c) == 0x7F for c in value):
+            _bad("id", value, "not a clean subject id")
+    _parse_ts(obs)
+    if "placeholder" in obs and not isinstance(obs["placeholder"], bool):
+        _bad("placeholder", obs["placeholder"], "not a boolean")
+    if kind == "resource":
+        for name in _RESOURCE_METRICS:
+            if name in obs:
+                if _finite_num(name, obs[name]) < 0:
+                    _bad(name, obs[name], "negative percentage")
+    elif kind == "reachability":
+        if "reachable" in obs and not isinstance(obs["reachable"], bool):
+            _bad("reachable", obs["reachable"], "not a boolean")
+    elif kind == "lane":
+        if "status" in obs:
+            status = obs["status"]
+            if not isinstance(status, str) or status != status.strip():
+                _bad("status", status, "not a clean status string")
+    elif kind == "provider":
+        if "http_status" in obs:
+            value = _finite_num("http_status", obs["http_status"])
+            if value != int(value) or not 100 <= value <= 599:
+                _bad("http_status", obs["http_status"],
+                     "not an HTTP status code")
+        if "quota_remaining" in obs:
+            _finite_num("quota_remaining", obs["quota_remaining"])
+        if "quota_supported" in obs and not isinstance(
+                obs["quota_supported"], bool):
+            _bad("quota_supported", obs["quota_supported"],
+                 "not a boolean")
+    return obs
+
+
+def _validate_entries(entries):
+    return [_validate_entry(entry) for entry in entries]
+
+
+def _strict_json_loads(text, path):
+    """json.loads rejecting duplicate keys and NaN/Infinity (M93)."""
+    def _object(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ObservationsError(
+                    "guardian observations file %r has duplicate "
+                    "key %r; refusing last-wins" % (path, key))
+            out[key] = value
+        return out
+
+    def _constant(token):
+        raise ObservationsError(
+            "guardian observations file %r contains %s; not strict "
+            "JSON" % (path, token))
+
+    try:
+        return json.loads(text, object_pairs_hook=_object,
+                          parse_constant=_constant)
+    except ObservationsError:
+        raise
+    except ValueError as error:
+        raise ObservationsError(
+            "guardian observations file %r is not valid JSON: %s"
+            % (path, error))
 
 
 def merge_observations(existing, new_observations):
@@ -443,16 +594,27 @@ def merge_observations(existing, new_observations):
     displace it. Result is capped at MAX_MERGED_OBSERVATIONS entries
     (freshest subjects win; keyless entries are kept first).
     """
+    extra = {}
     if isinstance(existing, dict):
-        current = existing.get("observations") or []
+        current = existing.get("observations")
+        if current is None:
+            current = []
+        elif not isinstance(current, list):
+            _bad("observations", current, "not a list")
+        extra = {k: v for k, v in existing.items()
+                 if k != "observations"}
     elif isinstance(existing, list):
         current = existing
-    else:
+    elif existing is None:
         current = []
+    else:
+        _bad("observations", existing, "not an object or list")
+    current = _validate_entries(current)
+    incoming = _validate_entries(list(new_observations or []))
     keyless = []
     by_key = {}
     order = []
-    for obs in list(current) + list(new_observations or []):
+    for obs in list(current) + incoming:
         key = _observation_key(obs)
         if key is None:
             keyless.append(obs)
@@ -466,25 +628,37 @@ def merge_observations(existing, new_observations):
     merged = keyless + [by_key[key] for key in order]
     if len(merged) > MAX_MERGED_OBSERVATIONS:
         merged = merged[:MAX_MERGED_OBSERVATIONS]
-    return {"observations": merged}
+    payload = dict(extra)
+    payload["observations"] = merged
+    return payload
 
 
-def load_observations_file(path):
+def load_observations_file(path, require_exists=False):
     """Load an observations file; missing file -> empty payload.
 
-    A malformed existing file raises instead of being silently
-    replaced: merging must never destroy other subjects' records.
+    A malformed or semantically corrupt existing file raises
+    ObservationsError instead of being silently replaced or
+    rewritten: merging must never destroy other subjects' records.
+    ``require_exists`` is for merge sources, where a missing file
+    is an operator error (typo), not a bootstrap (M93).
     """
     if not os.path.exists(path):
+        if require_exists:
+            raise ObservationsError(
+                "guardian observations source %r does not exist; "
+                "refusing to merge nothing" % path)
         return {"observations": []}
     with open(path, encoding="utf-8") as handle:
-        payload = json.load(handle)
+        payload = _strict_json_loads(handle.read(), path)
     if isinstance(payload, dict) and isinstance(
             payload.get("observations"), list):
+        _validate_entries(payload["observations"])
         return payload
     if isinstance(payload, list):
+        _validate_entries(payload)
         return {"observations": payload}
-    raise ValueError("observations file has unexpected shape: %s" % path)
+    raise ObservationsError(
+        "observations file has unexpected shape: %s" % path)
 
 
 def merge_into_file(path, new_observations):
@@ -502,7 +676,8 @@ def _atomic_write_json(path, payload):
                                suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+            json.dump(payload, handle, indent=2, sort_keys=True,
+                      allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -570,13 +745,22 @@ def main(argv=None):
                        help="target observations JSON (created if absent; "
                             "other subjects preserved)")
     args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except (ObservationsError, OSError) as error:
+        print(json.dumps({"error": str(error)}, sort_keys=True,
+                         allow_nan=False))
+        return 2
 
+
+def _run(args):
     if args.command == "merge":
-        source = load_observations_file(args.source)
+        source = load_observations_file(args.source,
+                                        require_exists=True)
         payload = merge_into_file(args.target, source["observations"])
         print(json.dumps({"merged_into": args.target,
                           "observations": len(payload["observations"])},
-                         sort_keys=True))
+                         sort_keys=True, allow_nan=False))
         return 0
 
     if args.command == "collect":
@@ -600,7 +784,8 @@ def main(argv=None):
         print(json.dumps(
             {"samples": len(observations), "interval_s": interval,
              "max_samples": count, "merged_into": args.merge_into,
-             "observations": observations}, sort_keys=True))
+             "observations": observations}, sort_keys=True,
+            allow_nan=False))
         return 0
 
     observation = sample_host(subject_id=args.id,
@@ -609,7 +794,7 @@ def main(argv=None):
     payload = {"observations": [observation]}
     if args.out:
         _atomic_write_json(args.out, payload)
-    print(json.dumps(payload, sort_keys=True))
+    print(json.dumps(payload, sort_keys=True, allow_nan=False))
     return 0
 
 
