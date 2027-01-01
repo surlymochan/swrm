@@ -96,10 +96,22 @@ placeholder changes (added + pruned) and overall wall-clock time
 bound the run on top of the per-cycle discovery deadline. An
 incomplete cycle still merges the subjects it found but never
 prunes; ``--dry-run`` reports every cycle and writes nothing.
+
+M92 (stage 51, #568) hardens the persisted-inventory trust surface:
+the ``complete`` flag is the only guard letting prune delete and
+diff trust removals, so a semantically corrupt inventory file
+(non-bool ``complete``, malformed/duplicate/inconsistent subjects,
+completeness contradicting its own source reports or truncation
+flags) is refused fail-loud instead of being truthiness-trusted.
+Only the exact placeholder shape is prunable -- a placeholder that
+gained evidence fields is real evidence. JSON is strict in
+(duplicate keys, NaN/Infinity tokens are corrupt) and out
+(``allow_nan=False``); padded ids are skipped, never rewritten.
 """
 
 import argparse
 import json
+import math
 import os
 import stat
 import sys
@@ -153,8 +165,8 @@ def _valid_id(value):
     """
     if not isinstance(value, str):
         return None
-    text = value.strip()
-    if not text or len(text) > MAX_ID_LEN:
+    text = value
+    if not text or len(text) > MAX_ID_LEN or text != text.strip():
         return None
     for char in text:
         if char == ":" or char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F:
@@ -295,6 +307,26 @@ SOURCE_TYPES = tuple(_FILE_PARSERS) + ("backends-dir", "declared")
 # Bounded, isolated source reading
 # ---------------------------------------------------------------------------
 
+def _strict_json_loads(text):
+    """json.loads rejecting duplicate keys and NaN/Infinity (M92)."""
+    def _object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+    def _constant(name):
+        raise ValueError("non-finite constant %s" % name)
+    return json.loads(text, object_pairs_hook=_object,
+                      parse_constant=_constant)
+
+
+def _finite_number(value):
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool) and math.isfinite(value))
+
+
 def _read_json_file(path):
     """Read one regular JSON file with a byte cap.
 
@@ -320,7 +352,7 @@ def _read_json_file(path):
     if len(raw) > MAX_FILE_BYTES:
         return None, "file exceeds size cap"
     try:
-        return json.loads(raw.decode("utf-8")), None
+        return _strict_json_loads(raw.decode("utf-8")), None
     except (ValueError, UnicodeDecodeError):
         return None, "invalid JSON"
 
@@ -353,7 +385,7 @@ def _read_backends_dir(path):
 
 
 def _clamp(value, low, high, default):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if not _finite_number(value):
         return default
     return max(low, min(high, value))
 
@@ -369,6 +401,8 @@ def discover(sources, max_subjects=MAX_SUBJECTS,
     """
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
+    elif not _finite_number(now):
+        raise ValueError("now must be a finite epoch number")
     clock = clock or time.monotonic
     max_subjects = int(_clamp(max_subjects, 1, MAX_SUBJECTS, MAX_SUBJECTS))
     deadline_s = float(_clamp(deadline_s, 0.0, MAX_DEADLINE_S,
@@ -492,10 +526,12 @@ def discover(sources, max_subjects=MAX_SUBJECTS,
 
 def subject_keys(inventory):
     """Sorted ``kind:id`` keys from an inventory dict (slice-2 input)."""
-    subjects = (inventory or {}).get("subjects") or []
-    return sorted(entry["subject"] for entry in subjects
-                  if isinstance(entry, dict)
-                  and _valid_subject_key(entry.get("subject")))
+    subjects = (inventory or {}).get("subjects")
+    if not isinstance(subjects, list):
+        return []
+    return sorted({entry["subject"] for entry in subjects
+                   if isinstance(entry, dict)
+                   and _valid_subject_key(entry.get("subject"))})
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +642,8 @@ def _atomic_write_json(path, payload):
                                suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+            json.dump(payload, handle, indent=2, sort_keys=True,
+                      allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -643,7 +680,7 @@ def merge_into_file(subjects, path, complete=True):
                 "error": error, "complete": False, "written": False,
                 "placeholders_added": 0}
     merged, report = merge_placeholders(subjects, payload)
-    report["complete"] = bool(complete) and not report["truncated"]
+    report["complete"] = complete is True and not report["truncated"]
     report["status"] = "ok" if report["complete"] else "incomplete"
     if report["placeholders_added"] or not os.path.exists(path):
         _atomic_write_json(path, merged)
@@ -661,7 +698,8 @@ def merge_into_file(subjects, path, complete=True):
 def _subject_sources(inventory):
     """Map subject key -> sorted source labels, valid entries only."""
     result = {}
-    for entry in (inventory or {}).get("subjects") or []:
+    entries = (inventory or {}).get("subjects")
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
         if _valid_subject_key(entry.get("subject")) is None:
@@ -683,7 +721,7 @@ def diff_inventories(previous, current):
     """
     prev = _subject_sources(previous)
     curr = _subject_sources(current)
-    current_complete = bool((current or {}).get("complete"))
+    current_complete = (current or {}).get("complete") is True
     added = [{"subject": key, "sources": curr[key]}
              for key in sorted(curr.keys() - prev.keys())]
     removed = [{"subject": key, "sources": prev[key]}
@@ -695,7 +733,7 @@ def diff_inventories(previous, current):
         for key in kept if prev[key] != curr[key]]
     return {
         "schema": SCHEMA_DIFF,
-        "previous_complete": bool((previous or {}).get("complete")),
+        "previous_complete": (previous or {}).get("complete") is True,
         "current_complete": current_complete,
         "removals_trusted": current_complete,
         "added": added,
@@ -709,8 +747,13 @@ def diff_inventories(previous, current):
 
 
 def _is_inventory_placeholder(entry):
-    """True only for the exact placeholder shape merge writes."""
+    """True only for the exact placeholder shape merge writes.
+
+    Extra fields mean the entry gained evidence (timestamp, status,
+    metrics); it is then a real observation and never prunable (M92).
+    """
     return (isinstance(entry, dict)
+            and set(entry) == {"kind", "id", "placeholder", "source"}
             and entry.get("placeholder") is True
             and entry.get("source") == "guardian-inventory"
             and entry.get("kind") in KINDS
@@ -751,7 +794,7 @@ def prune_placeholders(present_subjects, existing_payload, complete=True):
             if key in present:
                 placeholders_present += 1
                 kept_entries.append(entry)
-            elif complete:
+            elif complete is True:
                 pruned.append(key)
             else:
                 kept_entries.append(entry)
@@ -766,7 +809,7 @@ def prune_placeholders(present_subjects, existing_payload, complete=True):
     payload["observations"] = kept_entries
     report = {
         "schema": SCHEMA_PRUNE,
-        "complete": bool(complete),
+        "complete": complete is True,
         "invalid_subjects": invalid,
         "present_subjects": len(present),
         "placeholders_kept": placeholders_present,
@@ -775,7 +818,7 @@ def prune_placeholders(present_subjects, existing_payload, complete=True):
         "orphaned_real_subjects": sorted(orphaned),
         "total_observations": len(kept_entries),
     }
-    if not complete:
+    if complete is not True:
         report["refused"] = ("inventory incomplete: absence is not "
                              "trusted, nothing pruned")
     return payload, report
@@ -787,6 +830,8 @@ def _append_tombstones(path, subjects, now=None):
         return 0
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
+    elif not _finite_number(now):
+        raise ValueError("now must be a finite epoch number")
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     lines = "".join(json.dumps({
@@ -794,7 +839,7 @@ def _append_tombstones(path, subjects, now=None):
         "subject": key,
         "reason": "absent-from-complete-inventory",
         "pruned_at": now,
-    }, sort_keys=True) + "\n" for key in subjects)
+    }, sort_keys=True, allow_nan=False) + "\n" for key in subjects)
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(lines)
     return len(subjects)
@@ -825,7 +870,7 @@ def prune_into_file(subjects, path, complete=True, dry_run=False,
     report["dry_run"] = bool(dry_run)
     report["written"] = False
     report["tombstones_appended"] = 0
-    if not complete:
+    if complete is not True:
         report["status"] = "refused"
         return report
     report["status"] = "ok"
@@ -951,7 +996,7 @@ def refresh_cycles(discover_fn, into_path, interval=DEFAULT_INTERVAL_S,
                 report["stopped_reason"] = "time_budget_exhausted"
                 break
         inventory = discover_fn(index)
-        complete = bool((inventory or {}).get("complete"))
+        complete = (inventory or {}).get("complete") is True
         subjects = subject_keys(inventory)
         diff = diff_inventories(previous, inventory)
         merged, merge_report = merge_placeholders(subjects, payload)
@@ -1012,13 +1057,71 @@ def refresh_cycles(discover_fn, into_path, interval=DEFAULT_INTERVAL_S,
     return report
 
 
+def validate_inventory(data):
+    """Semantic validation of a persisted inventory (M92, #568).
+
+    Returns an error reason or None. The ``complete`` flag guards
+    deletion (prune) and trusted removals (diff), so anything
+    semantically corrupt -- non-bool complete, malformed, duplicate
+    or self-inconsistent subjects, completeness contradicting the
+    file's own source reports / truncation flags -- is refused
+    rather than truthiness-trusted. A merely incomplete inventory
+    (complete false) is valid: it merges, and prune refuses on it.
+    """
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        return "unexpected inventory format"
+    if not isinstance(data.get("complete"), bool):
+        return "corrupt inventory: complete is not a boolean"
+    if "generated_at" in data and not _finite_number(data["generated_at"]):
+        return "corrupt inventory: generated_at is not finite"
+    subjects = data.get("subjects")
+    if not isinstance(subjects, list):
+        return "corrupt inventory: subjects is not a list"
+    seen = set()
+    for entry in subjects:
+        if not isinstance(entry, dict):
+            return "corrupt inventory: subject entry is not an object"
+        parsed = _valid_subject_key(entry.get("subject"))
+        if parsed is None:
+            return "corrupt inventory: invalid subject key"
+        if entry["subject"] in seen:
+            return "corrupt inventory: duplicate subject"
+        seen.add(entry["subject"])
+        if "kind" in entry and entry["kind"] != parsed[0]:
+            return "corrupt inventory: subject kind mismatch"
+        if "id" in entry and entry["id"] != parsed[1]:
+            return "corrupt inventory: subject id mismatch"
+        if "health" in entry and entry["health"] != "unknown":
+            return "corrupt inventory: subject health is not unknown"
+        for field in ("namespaces", "sources"):
+            if field in entry and (not isinstance(entry[field], list)
+                                   or not all(isinstance(v, str)
+                                              for v in entry[field])):
+                return "corrupt inventory: subject %s malformed" % field
+    if data["complete"]:
+        for flag in ("sources_truncated", "subjects_truncated"):
+            if data.get(flag) is True:
+                return ("corrupt inventory: complete but %s" % flag)
+        reports = data.get("sources")
+        if reports is not None:
+            if not isinstance(reports, list):
+                return "corrupt inventory: sources is not a list"
+            for report in reports:
+                if not isinstance(report, dict) \
+                        or report.get("status") != "ok":
+                    return ("corrupt inventory: complete but a source "
+                            "did not report ok")
+    return None
+
+
 def _load_inventory_file(path):
     """Load and shape-check an inventory JSON. (data, error)."""
     data, error = _read_json_file(path)
     if error is not None:
         return None, error
-    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
-        return None, "unexpected inventory format"
+    error = validate_inventory(data)
+    if error is not None:
+        return None, error
     return data, None
 
 
@@ -1157,6 +1260,14 @@ def main(argv=None):
                          help="append JSONL tombstones for pruned "
                               "placeholders to this file")
     args = parser.parse_args(argv)
+    for field in ("now", "deadline"):
+        value = getattr(args, field, None)
+        if value is not None and not _finite_number(value):
+            print(json.dumps(
+                {"status": "error",
+                 "error": "--%s must be a finite number" % field},
+                sort_keys=True))
+            return 2
 
     if args.command == "diff":
         previous, error = _load_inventory_file(args.prev)
@@ -1165,10 +1276,10 @@ def main(argv=None):
         if error is not None:
             print(json.dumps(
                 {"schema": SCHEMA_DIFF, "status": "error",
-                 "error": error}, sort_keys=True))
+                 "error": error}, sort_keys=True, allow_nan=False))
             return 2
         print(json.dumps(diff_inventories(previous, current),
-                         indent=2, sort_keys=True))
+                         indent=2, sort_keys=True, allow_nan=False))
         return 0
 
     sources = _sources_from_args(args)
@@ -1190,19 +1301,21 @@ def main(argv=None):
             budget_s=args.budget_seconds, dry_run=args.dry_run,
             ledger_path=args.ledger, inventory_out=args.inventory_out,
             prev_inventory=prev_inventory, now=args.now)
-        print(json.dumps(report, sort_keys=True))
+        print(json.dumps(report, sort_keys=True, allow_nan=False))
         return 0 if report["status"] == "ok" else 2
     if args.command == "discover":
         if not sources:
             parser.error("discover needs at least one source")
         inventory = _discover_from_args(args, sources)
-        text = json.dumps(inventory, indent=2, sort_keys=True) + "\n"
+        text = json.dumps(inventory, indent=2, sort_keys=True,
+                          allow_nan=False) + "\n"
         if args.out:
             with open(args.out, "w", encoding="utf-8") as handle:
                 handle.write(text)
             print(json.dumps({"complete": inventory["complete"],
                               "subjects": len(inventory["subjects"]),
-                              "counts": inventory["counts"]}, sort_keys=True))
+                              "counts": inventory["counts"]},
+                             sort_keys=True, allow_nan=False))
         else:
             sys.stdout.write(text)
         return 0
@@ -1220,10 +1333,10 @@ def main(argv=None):
                 report["placeholders_added"] = 0
             else:
                 report["placeholders_pruned"] = 0
-            print(json.dumps(report, sort_keys=True))
+            print(json.dumps(report, sort_keys=True, allow_nan=False))
             return 2
         subjects.extend(subject_keys(data))
-        complete = complete and bool(data.get("complete"))
+        complete = complete and data.get("complete") is True
     if sources:
         inventory = _discover_from_args(args, sources)
         subjects.extend(subject_keys(inventory))
@@ -1238,7 +1351,7 @@ def main(argv=None):
                                  dry_run=args.dry_run,
                                  ledger_path=args.ledger,
                                  now=args.now)
-    print(json.dumps(report, sort_keys=True))
+    print(json.dumps(report, sort_keys=True, allow_nan=False))
     return 2 if report["status"] in ("error", "refused") else 0
 
 if __name__ == "__main__":
